@@ -1,0 +1,19 @@
+[package]
+name = "seshat-swarm"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "seshat-swarm"
+path = "src/main.rs"
+
+[dependencies]
+clap    = { version = "4", features = ["derive"] }
+portable-pty = "0.9"
+libc    = "0.2"
+anyhow  = "1"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
