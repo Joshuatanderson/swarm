@@ -261,4 +261,40 @@ mod tests {
         // SIGTERM causes a non-zero exit.
         assert_ne!(code, 0, "expected non-zero exit after SIGTERM");
     }
+
+    #[test]
+    fn ready_signal_unblocks_when_fifo_written() {
+        // Spawn a shell that writes to $SESHAT_READY_PIPE then idles —
+        // exactly what the real SessionStart hook does.
+        let (mut handle, ready) = spawn(vec![
+            "sh".into(),
+            "-c".into(),
+            r#"printf 'test-payload' >"$SESHAT_READY_PIPE"; sleep 60"#.into(),
+        ])
+        .unwrap();
+
+        let payload = ready.wait().unwrap();
+        assert_eq!(payload, "test-payload");
+
+        handle.kill().ok();
+    }
+
+    #[test]
+    fn take_output_yields_child_output() {
+        let (mut handle, _ready) =
+            spawn(vec!["echo".into(), "transferred".into()]).unwrap();
+
+        // Move the receiver out of the handle, drain it, verify the content.
+        let rx = handle.take_output();
+        let mut output = Vec::new();
+        while let Ok(chunk) = rx.recv() {
+            output.extend(chunk);
+        }
+
+        assert!(
+            String::from_utf8_lossy(&output).contains("transferred"),
+            "expected 'transferred' in output after take_output()"
+        );
+        assert_eq!(handle.wait().unwrap(), 0);
+    }
 }
