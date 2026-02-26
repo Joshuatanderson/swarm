@@ -1,6 +1,10 @@
 mod pty;
 mod session;
 #[cfg(feature = "gui")]
+mod ansi;
+#[cfg(feature = "gui")]
+mod test_harness;
+#[cfg(feature = "gui")]
 mod ui;
 
 use clap::{Parser, Subcommand};

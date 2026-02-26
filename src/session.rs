@@ -20,6 +20,7 @@ pub struct SessionHandle {
 
 impl SessionHandle {
     /// Return the PID of the child process, if available.
+    #[cfg(feature = "gui")]
     pub fn pid(&self) -> Option<u32> {
         self.child.process_id()
     }
@@ -79,6 +80,11 @@ pub fn spawn(cmd: Vec<String>) -> Result<SessionHandle> {
 
     let mut cmd_builder = CommandBuilder::new(&cmd[0]);
     cmd_builder.args(&cmd[1..]);
+    // Strip env vars that would confuse child processes:
+    // - CLAUDECODE: prevents Claude Code from thinking it's nested
+    // - SESHAT_TEST_SOCKET: prevents children from binding our control socket
+    cmd_builder.env_remove("CLAUDECODE");
+    cmd_builder.env_remove("SESHAT_TEST_SOCKET");
     if let Ok(cwd) = std::env::current_dir() {
         cmd_builder.cwd(cwd);
     }
@@ -88,6 +94,20 @@ pub fn spawn(cmd: Vec<String>) -> Result<SessionHandle> {
         .spawn_command(cmd_builder)
         .context("spawn_command failed")?;
     drop(pair.slave);
+
+    // Disable PTY echo via the master fd. When the GUI sends input through
+    // the PTY, we don't want the terminal driver to echo it back — the GUI
+    // manages its own input display. Child programs that need raw mode (like
+    // Claude Code) set their own terminal flags on the slave side.
+    if let Some(master_fd) = pair.master.as_raw_fd() {
+        unsafe {
+            let mut termios: libc::termios = std::mem::zeroed();
+            if libc::tcgetattr(master_fd, &mut termios) == 0 {
+                termios.c_lflag &= !libc::ECHO;
+                libc::tcsetattr(master_fd, libc::TCSANOW, &termios);
+            }
+        }
+    }
 
     let mut master_reader = pair.master.try_clone_reader().context("clone PTY reader")?;
     let mut master_writer = pair.master.take_writer().context("take PTY writer")?;
