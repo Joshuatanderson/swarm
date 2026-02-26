@@ -15,7 +15,9 @@ use std::path::{Path, PathBuf};
 /// seshat-swarm), the script is a no-op.
 const HOOK_SCRIPT: &str = r#"#!/bin/sh
 # Seshat-swarm SessionStart hook.
-# Signals the parent seshat-swarm process that Claude has initialised.
+# When SESHAT_READY_PIPE is set, writes the session JSON to the named pipe,
+# unblocking ReadySignal::wait() in the parent seshat-swarm process.
+# When SESHAT_READY_PIPE is absent (normal Claude sessions), this is a no-op.
 read -r json
 pipe="${SESHAT_READY_PIPE:-}"
 if [ -n "$pipe" ] && [ -p "$pipe" ]; then
@@ -27,9 +29,12 @@ exit 0
 // ── Paths ─────────────────────────────────────────────────────────────────────
 
 fn config_dir() -> Result<PathBuf> {
-    dirs::config_dir()
-        .context("cannot determine user config directory")
-        .map(|d| d.join("seshat-swarm"))
+    // Use ~/.claude rather than ~/Library/Application Support/seshat-swarm so
+    // the hook script path never contains spaces — spaces cause silent failures
+    // when Claude Code shells out to execute the command.
+    dirs::home_dir()
+        .context("cannot determine home directory")
+        .map(|h| h.join(".claude"))
 }
 
 fn settings_path() -> Result<PathBuf> {
@@ -56,7 +61,7 @@ fn write_hook_script() -> Result<PathBuf> {
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("create config dir: {}", dir.display()))?;
 
-    let path = dir.join("session-start.sh");
+    let path = dir.join("seshat-hook.sh");
     std::fs::write(&path, HOOK_SCRIPT)
         .with_context(|| format!("write hook script: {}", path.display()))?;
 
