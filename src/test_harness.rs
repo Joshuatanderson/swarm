@@ -20,6 +20,7 @@ const NUM_SLOTS: usize = 2;
 pub struct SlotState {
     pub status: AgentStatus,
     pub output_log: Vec<u8>,
+    pub content_text: String,
 }
 
 pub struct TestState {
@@ -33,6 +34,7 @@ impl TestState {
             .map(|_| SlotState {
                 status: AgentStatus::Idle,
                 output_log: Vec::new(),
+                content_text: String::new(),
             })
             .collect();
         Self {
@@ -62,54 +64,66 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
                     Err(_) => return,
                 };
 
-                let Ok((stream, _)) = listener.accept() else {
-                    return;
-                };
+                // Accept connections in a loop so clients can reconnect
+                // (e.g. repeated debug queries against a live instance).
+                for stream_result in listener.incoming() {
+                    let Ok(stream) = stream_result else { break };
 
-                let reader = std::io::BufReader::new(stream.try_clone().unwrap());
-                let mut writer = stream;
+                    let reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let mut writer = stream;
 
-                for line in reader.lines() {
-                    let Ok(line) = line else { break };
-                    let line = line.trim().to_string();
-                    if line.is_empty() {
-                        continue;
-                    }
-
-                    let slot = parse_slot(&line);
-
-                    if line.contains("\"quit\"") {
-                        let _ =
-                            futures::executor::block_on(sender.send(Message::Quit));
-                    } else if line.contains("\"launch\"") {
-                        let _ =
-                            futures::executor::block_on(sender.send(Message::Launch(slot)));
-                    } else if line.contains("\"kill\"") {
-                        let _ =
-                            futures::executor::block_on(sender.send(Message::Kill(slot)));
-                    } else if line.contains("\"send_input\"") {
-                        if let Some(data) = parse_data(&line) {
-                            let _ = futures::executor::block_on(
-                                sender.send(Message::SendInput(slot, data)),
-                            );
+                    for line in reader.lines() {
+                        let Ok(line) = line else { break };
+                        let line = line.trim().to_string();
+                        if line.is_empty() {
+                            continue;
                         }
-                    } else if line.contains("\"status\"") {
-                        let state = shared.lock().unwrap();
-                        let status_str = match &state.slots[slot].status {
-                            AgentStatus::Idle => "idle",
-                            AgentStatus::Pending => "pending",
-                            AgentStatus::Ready(_) => "ready",
-                        };
-                        let resp = format!("{{\"status\":\"{status_str}\"}}\n");
-                        let _ = writer.write_all(resp.as_bytes());
-                        let _ = writer.flush();
-                    } else if line.contains("\"output\"") {
-                        let state = shared.lock().unwrap();
-                        let hex = hex_encode(&state.slots[slot].output_log);
-                        let resp = format!("{{\"output\":\"{hex}\"}}\n");
-                        let _ = writer.write_all(resp.as_bytes());
-                        let _ = writer.flush();
+
+                        let slot = parse_slot(&line);
+
+                        if line.contains("\"quit\"") {
+                            let _ =
+                                futures::executor::block_on(sender.send(Message::Quit));
+                            return; // quit exits the listener entirely
+                        } else if line.contains("\"launch\"") {
+                            let _ = futures::executor::block_on(
+                                sender.send(Message::Launch(slot)),
+                            );
+                        } else if line.contains("\"kill\"") {
+                            let _ =
+                                futures::executor::block_on(sender.send(Message::Kill(slot)));
+                        } else if line.contains("\"send_input\"") {
+                            if let Some(data) = parse_data(&line) {
+                                let _ = futures::executor::block_on(
+                                    sender.send(Message::SendInput(slot, data)),
+                                );
+                            }
+                        } else if line.contains("\"status\"") {
+                            let state = shared.lock().unwrap();
+                            let status_str = match &state.slots[slot].status {
+                                AgentStatus::Idle => "idle",
+                                AgentStatus::Pending => "pending",
+                                AgentStatus::Ready(_) => "ready",
+                            };
+                            let resp = format!("{{\"status\":\"{status_str}\"}}\n");
+                            let _ = writer.write_all(resp.as_bytes());
+                            let _ = writer.flush();
+                        } else if line.contains("\"content\"") {
+                            let state = shared.lock().unwrap();
+                            let hex =
+                                hex_encode(state.slots[slot].content_text.as_bytes());
+                            let resp = format!("{{\"content\":\"{hex}\"}}\n");
+                            let _ = writer.write_all(resp.as_bytes());
+                            let _ = writer.flush();
+                        } else if line.contains("\"output\"") {
+                            let state = shared.lock().unwrap();
+                            let hex = hex_encode(&state.slots[slot].output_log);
+                            let resp = format!("{{\"output\":\"{hex}\"}}\n");
+                            let _ = writer.write_all(resp.as_bytes());
+                            let _ = writer.flush();
+                        }
                     }
+                    // Client disconnected — loop back to accept next connection.
                 }
 
                 let _ = done_tx.send(());

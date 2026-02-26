@@ -27,9 +27,11 @@ command -v claude >/dev/null 2>&1 || { echo "SKIP: claude not in PATH"; exit 0; 
 
 # ── Build ────────────────────────────────────────────────────────────────────
 
+SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
+
 echo "--- Building seshat-swarm (gui) ---"
-"$CARGO" build --features gui 2>&1
-BINARY="${CARGO_TARGET_DIR:-target}/debug/seshat-swarm"
+"$CARGO" build --features gui --manifest-path "$SCRIPT_DIR/Cargo.toml" 2>&1
+BINARY="${CARGO_TARGET_DIR:-$SCRIPT_DIR/target}/debug/seshat-swarm"
 
 # ── Launch GUI with claude --print ───────────────────────────────────────────
 

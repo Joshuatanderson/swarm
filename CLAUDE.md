@@ -28,5 +28,14 @@
   pushes, branch resets, deployments) without explicit user approval.
 - When in doubt about blast radius, describe the action and ask first.
 
+# Launch paths must stay in sync
+Three files launch the GUI binary. All **must** use the identical pattern:
+build with `cargo build --features gui --manifest-path <project>/Cargo.toml`,
+then exec `<target>/debug/seshat-swarm ui -- <args>` with `SESHAT_TEST_SOCKET`
+set. If you change the launch sequence in any one of these, update the others:
+- `launch.sh` — user-facing launcher (aliased as `swarm` in ~/.zshrc)
+- `tests/e2e_gui.rs` — `GuiProcess::spawn()`
+- `tests/real_claude.sh` — real-Claude E2E test
+
 # Toolchain
 - `cargo` is not in shell PATH. Always use `~/.cargo/bin/cargo`.

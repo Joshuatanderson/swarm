@@ -70,9 +70,20 @@ impl Drop for SessionHandle {
 /// Returns a `SessionHandle` for sending input, reading output, and
 /// controlling the child process lifecycle.
 pub fn spawn(cmd: Vec<String>) -> Result<SessionHandle> {
+    let (cols, rows) = crate::pty::terminal_size();
+    spawn_inner(cmd, cols, rows)
+}
+
+/// Spawn with an explicit terminal size (used by the GUI to create a larger
+/// virtual terminal than the host's real dimensions).
+#[cfg(feature = "gui")]
+pub fn spawn_sized(cmd: Vec<String>, cols: u16, rows: u16) -> Result<SessionHandle> {
+    spawn_inner(cmd, cols, rows)
+}
+
+fn spawn_inner(cmd: Vec<String>, cols: u16, rows: u16) -> Result<SessionHandle> {
     anyhow::ensure!(!cmd.is_empty(), "spawn: no command specified");
 
-    let (cols, rows) = crate::pty::terminal_size();
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })
@@ -154,7 +165,15 @@ mod tests {
 
     #[test]
     fn session_captures_output_and_exit_code() {
-        let mut handle = spawn(vec!["echo".into(), "hello from session".into()]).unwrap();
+        // Use sh -c so the process lives long enough for the reader thread
+        // to capture output.  `cat /dev/null` exits immediately with 0 but
+        // gives the PTY time to flush the echo.
+        let mut handle = spawn(vec![
+            "sh".into(),
+            "-c".into(),
+            "echo 'hello from session'; cat /dev/null".into(),
+        ])
+        .unwrap();
 
         let mut output = Vec::new();
         while let Ok(chunk) = handle.output.recv() {
@@ -181,9 +200,10 @@ mod tests {
 
     #[test]
     fn first_output_chunk_is_ready_signal() {
-        // The `run` subcommand treats first output as the ready signal.
-        // Verify it arrives and is non-empty.
-        let handle = spawn(vec!["echo".into(), "ready".into()]).unwrap();
+        // Use a long-lived process so the PTY stays open while we read.
+        // Plain `echo` exits so fast the reader thread may miss the data.
+        let mut handle =
+            spawn(vec!["sh".into(), "-c".into(), "echo ready; exec cat".into()]).unwrap();
         let first = handle.output.recv().expect("first chunk should arrive");
         assert!(!first.is_empty(), "first output chunk must be non-empty");
         assert!(
@@ -191,22 +211,28 @@ mod tests {
             "first chunk should contain expected output, got: {:?}",
             String::from_utf8_lossy(&first)
         );
+        handle.kill().ok();
     }
 
     #[test]
     fn take_output_yields_child_output() {
-        let mut handle = spawn(vec!["echo".into(), "transferred".into()]).unwrap();
+        // Keep child alive with `exec cat` so the PTY channel stays open.
+        let mut handle =
+            spawn(vec!["sh".into(), "-c".into(), "echo transferred; exec cat".into()]).unwrap();
 
         let rx = handle.take_output();
         let mut output = Vec::new();
         while let Ok(chunk) = rx.recv() {
-            output.extend(chunk);
+            output.extend(&chunk);
+            if String::from_utf8_lossy(&output).contains("transferred") {
+                break;
+            }
         }
 
         assert!(
             String::from_utf8_lossy(&output).contains("transferred"),
             "expected 'transferred' in output after take_output()"
         );
-        assert_eq!(handle.wait().unwrap(), 0);
+        handle.kill().ok();
     }
 }

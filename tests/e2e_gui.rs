@@ -69,9 +69,10 @@ struct GuiProcess {
 
 impl GuiProcess {
     fn spawn(cmd: &[&str], socket_path: &str) -> Self {
-        // Build the binary first.
+        // Build the binary — same command as launch.sh.
+        let manifest = format!("{}/Cargo.toml", env!("CARGO_MANIFEST_DIR"));
         let status = Command::new(env!("CARGO"))
-            .args(["build", "--features", "gui"])
+            .args(["build", "--features", "gui", "--manifest-path", &manifest])
             .status()
             .expect("cargo build failed");
         assert!(status.success(), "cargo build --features gui failed");
@@ -79,7 +80,7 @@ impl GuiProcess {
         let binary = format!(
             "{}/debug/seshat-swarm",
             std::env::var("CARGO_TARGET_DIR")
-                .unwrap_or_else(|_| "target".to_string())
+                .unwrap_or_else(|_| format!("{}/target", env!("CARGO_MANIFEST_DIR")))
         );
 
         let mut args = vec!["ui", "--"];
@@ -148,11 +149,18 @@ fn launch_echo_and_verify_output() {
     // Wait for ready — the first output chunk ("hello\n") triggers it.
     wait_for_status(&mut writer, &mut reader, "ready");
 
-    // Check output contains "hello".
+    // Verify raw output contains "hello".
     let output = get_output(&mut writer, &mut reader);
     assert!(
         output.contains("hello"),
-        "expected output to contain 'hello', got: {output:?}"
+        "expected raw output to contain 'hello', got: {output:?}"
+    );
+
+    // Verify the display pipeline (content_text) also contains "hello".
+    let content = get_content(&mut writer, &mut reader);
+    assert!(
+        content.contains("hello"),
+        "expected displayed content to contain 'hello', got: {content:?}"
     );
 
     // Clean up: kill the lingering cat.
@@ -194,6 +202,17 @@ fn get_output(writer: &mut UnixStream, reader: &mut BufReader<UnixStream>) -> St
     String::from_utf8_lossy(&hex_decode(&hex)).to_string()
 }
 
+/// Get the processed display content (what the GUI actually shows).
+fn get_content(writer: &mut UnixStream, reader: &mut BufReader<UnixStream>) -> String {
+    let resp = query(writer, reader, r#"{"cmd":"content"}"#);
+    let hex = resp
+        .trim()
+        .trim_start_matches(r#"{"content":""#)
+        .trim_end_matches(r#""}"#)
+        .to_string();
+    String::from_utf8_lossy(&hex_decode(&hex)).to_string()
+}
+
 /// Wait for output to contain a target substring.
 fn wait_for_output_contains(
     writer: &mut UnixStream,
@@ -209,6 +228,23 @@ fn wait_for_output_contains(
     }
     let output = get_output(writer, reader);
     panic!("output never contained '{target}', got: {output:?}");
+}
+
+/// Wait for displayed content (content_text) to contain a target substring.
+fn wait_for_content_contains(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    target: &str,
+) {
+    for _ in 0..200 {
+        let content = get_content(writer, reader);
+        if content.contains(target) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let content = get_content(writer, reader);
+    panic!("content never contained '{target}', got: {content:?}");
 }
 
 #[test]
@@ -230,8 +266,9 @@ fn cat_echo_round_trip() {
         r#"{"cmd":"send_input","data":"hello from test\n"}"#,
     );
 
-    // Wait for the echoed input to appear in output.
+    // Wait for the echoed input to appear in both raw output and display content.
     wait_for_output_contains(&mut writer, &mut reader, "hello from test");
+    wait_for_content_contains(&mut writer, &mut reader, "hello from test");
 
     // Clean up.
     fire(&mut writer, r#"{"cmd":"kill"}"#);
@@ -284,6 +321,21 @@ fn get_output_slot(
     String::from_utf8_lossy(&hex_decode(&hex)).to_string()
 }
 
+fn get_content_slot(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    slot: usize,
+) -> String {
+    let cmd = format!(r#"{{"cmd":"content","slot":{slot}}}"#);
+    let resp = query(writer, reader, &cmd);
+    let hex = resp
+        .trim()
+        .trim_start_matches(r#"{"content":""#)
+        .trim_end_matches(r#""}"#)
+        .to_string();
+    String::from_utf8_lossy(&hex_decode(&hex)).to_string()
+}
+
 fn wait_for_output_slot_contains(
     writer: &mut UnixStream,
     reader: &mut BufReader<UnixStream>,
@@ -299,6 +351,23 @@ fn wait_for_output_slot_contains(
     }
     let output = get_output_slot(writer, reader, slot);
     panic!("slot {slot} output never contained '{target}', got: {output:?}");
+}
+
+fn wait_for_content_slot_contains(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    slot: usize,
+    target: &str,
+) {
+    for _ in 0..200 {
+        let content = get_content_slot(writer, reader, slot);
+        if content.contains(target) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let content = get_content_slot(writer, reader, slot);
+    panic!("slot {slot} content never contained '{target}', got: {content:?}");
 }
 
 #[test]
@@ -328,9 +397,11 @@ fn dual_instance_independent_output() {
         r#"{"cmd":"send_input","slot":1,"data":"bravo\n"}"#,
     );
 
-    // Verify each slot got its own output.
+    // Verify each slot got its own output (raw and displayed).
     wait_for_output_slot_contains(&mut writer, &mut reader, 0, "alpha");
     wait_for_output_slot_contains(&mut writer, &mut reader, 1, "bravo");
+    wait_for_content_slot_contains(&mut writer, &mut reader, 0, "alpha");
+    wait_for_content_slot_contains(&mut writer, &mut reader, 1, "bravo");
 
     // Kill slot 0 — slot 1 should still be ready.
     fire(&mut writer, r#"{"cmd":"kill","slot":0}"#);

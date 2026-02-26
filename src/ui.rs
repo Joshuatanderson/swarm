@@ -4,8 +4,10 @@ use iced::{
 };
 use std::sync::{Arc, Mutex};
 
-const OUTPUT_MAX_BYTES: usize = 1_024 * 1_024; // 1 MB cap
 const NUM_SLOTS: usize = 2;
+const VT_COLS: u16 = 120;
+const VT_ROWS: u16 = 24;
+const VT_SCROLLBACK: usize = 1000;
 
 // ── Messages ─────────────────────────────────────────────────────────────────
 
@@ -21,6 +23,7 @@ pub enum Message {
     InputSubmitted(usize),
     SendInput(usize, String),
     SelectSlot(usize),
+    ToggleView(usize),
     Quit,
 }
 
@@ -29,6 +32,13 @@ pub enum AgentStatus {
     Idle,
     Pending,
     Ready(u32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum OutputView {
+    #[default]
+    Filtered,
+    Raw,
 }
 
 // ── AgentSlot ────────────────────────────────────────────────────────────────
@@ -41,8 +51,9 @@ pub struct AgentSlot {
     session: Option<crate::session::SessionHandle>,
     session_mailbox: Arc<Mutex<Option<(crate::session::SessionHandle, Vec<u8>)>>>,
     output_log: Vec<u8>,
-    output_text: String,
+    vt_parser: vt100::Parser,
     input_text: String,
+    output_view: OutputView,
 }
 
 impl AgentSlot {
@@ -55,21 +66,69 @@ impl AgentSlot {
             session: None,
             session_mailbox: Arc::new(Mutex::new(None)),
             output_log: Vec::new(),
-            output_text: String::new(),
+            vt_parser: vt100::Parser::new(VT_ROWS, VT_COLS, VT_SCROLLBACK),
             input_text: String::new(),
+            output_view: OutputView::default(),
         }
     }
 
     fn append_output(&mut self, data: &[u8]) {
         self.output_log.extend(data);
-        let stripped = crate::ansi::strip(data);
-        let text = String::from_utf8_lossy(&stripped);
-        self.output_text.push_str(&text);
+        self.vt_parser.process(data);
+    }
 
-        if self.output_text.len() > OUTPUT_MAX_BYTES {
-            let drain = self.output_text.len() - OUTPUT_MAX_BYTES;
-            let boundary = self.output_text.ceil_char_boundary(drain);
-            self.output_text.drain(..boundary);
+    fn content_text(&self) -> String {
+        let screen = self.vt_parser.screen().contents();
+        let lines: Vec<&str> = screen.lines().collect();
+        if lines.is_empty() {
+            return String::new();
+        }
+
+        // Skip banner/logo at top (lines containing block drawing characters).
+        let start = lines
+            .iter()
+            .position(|line| {
+                let t = line.trim();
+                !t.is_empty() && !t.chars().any(|c| "▀▄█▌▐░▒▓".contains(c))
+            })
+            .unwrap_or(0);
+
+        // Detect status bar: last non-blank block (≤3 lines) preceded by a blank line.
+        let status_start = detect_status_block(&lines, start);
+        let content_end = status_start.unwrap_or(lines.len());
+
+        // Trim trailing blank lines from the content area.
+        let mut trimmed_end = content_end;
+        while trimmed_end > start && lines[trimmed_end - 1].trim().is_empty() {
+            trimmed_end -= 1;
+        }
+
+        if trimmed_end <= start {
+            return String::new();
+        }
+
+        lines[start..trimmed_end].join("\n")
+    }
+
+    fn raw_text(&self) -> String {
+        self.vt_parser.screen().contents()
+    }
+
+    fn status_text(&self) -> String {
+        let screen = self.vt_parser.screen().contents();
+        let lines: Vec<&str> = screen.lines().collect();
+        if lines.is_empty() {
+            return String::new();
+        }
+
+        if let Some(start) = detect_status_block(&lines, 0) {
+            let mut end = lines.len();
+            while end > start && lines[end - 1].trim().is_empty() {
+                end -= 1;
+            }
+            lines[start..end].join("\n")
+        } else {
+            String::new()
         }
     }
 
@@ -85,7 +144,7 @@ impl AgentSlot {
             async move {
                 let (tx, rx) = futures::channel::oneshot::channel::<()>();
                 std::thread::spawn(move || {
-                    let Ok(handle) = crate::session::spawn(cmd) else {
+                    let Ok(handle) = crate::session::spawn_sized(cmd, VT_COLS, VT_ROWS) else {
                         return;
                     };
                     if let Ok(first_chunk) = handle.output.recv() {
@@ -145,8 +204,37 @@ impl AgentSlot {
         }
         self.session = None;
         self.output_log.clear();
-        self.output_text.clear();
+        self.vt_parser = vt100::Parser::new(VT_ROWS, VT_COLS, VT_SCROLLBACK);
         self.status = AgentStatus::Idle;
+    }
+}
+
+/// Detect the status bar as the last non-blank block (≤3 lines) preceded by a
+/// blank line.  Returns the starting line index of the status block, or `None`
+/// if no such block exists.  `min_start` is the earliest line index to consider
+/// (so banner lines are excluded).
+fn detect_status_block(lines: &[&str], min_start: usize) -> Option<usize> {
+    // Walk backwards to find the end of the last non-blank block.
+    let mut end = lines.len();
+    while end > min_start && lines[end - 1].trim().is_empty() {
+        end -= 1;
+    }
+    if end <= min_start {
+        return None;
+    }
+
+    // Walk backwards through the non-blank block.
+    let mut block_start = end;
+    while block_start > min_start && !lines[block_start - 1].trim().is_empty() {
+        block_start -= 1;
+    }
+
+    // The block must be preceded by a blank line (i.e. block_start > min_start)
+    // and be at most 3 lines long.
+    if block_start > min_start && (end - block_start) <= 3 {
+        Some(block_start)
+    } else {
+        None
     }
 }
 
@@ -175,6 +263,7 @@ impl State {
         for (i, slot) in self.slots.iter().enumerate() {
             ts.slots[i].status = slot.status.clone();
             ts.slots[i].output_log = slot.output_log.clone();
+            ts.slots[i].content_text = slot.content_text();
         }
         ts.active_slot = self.active_slot;
     }
@@ -223,6 +312,13 @@ impl State {
                 if idx < NUM_SLOTS {
                     self.active_slot = idx;
                 }
+                Task::none()
+            }
+            Message::ToggleView(slot) => {
+                self.slots[slot].output_view = match self.slots[slot].output_view {
+                    OutputView::Filtered => OutputView::Raw,
+                    OutputView::Raw => OutputView::Filtered,
+                };
                 Task::none()
             }
             Message::Quit => {
@@ -287,11 +383,7 @@ impl State {
                         style
                     }
                 });
-            let btn = if is_active {
-                btn
-            } else {
-                btn.on_press(Message::SelectSlot(s.id))
-            };
+            let btn = btn.on_press(Message::SelectSlot(s.id));
             slot_list = slot_list.push(btn);
         }
 
@@ -310,9 +402,72 @@ impl State {
             matches!(slot.status, AgentStatus::Ready(_)).then_some(Message::Kill(active)),
         );
 
+        // Tab bar: Filtered / Raw toggle.
+        let is_filtered = slot.output_view == OutputView::Filtered;
+        let filtered_btn = button(text("Filtered").size(12))
+            .style(move |theme: &iced::Theme, status| {
+                if is_filtered {
+                    iced::widget::button::primary(theme, status)
+                } else {
+                    let palette = theme.extended_palette();
+                    let border_color = palette.primary.base.color;
+                    let mut style = iced::widget::button::Style {
+                        background: None,
+                        text_color: border_color,
+                        border: iced::Border {
+                            color: border_color,
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..Default::default()
+                    };
+                    if matches!(status, iced::widget::button::Status::Hovered) {
+                        style.background = Some(iced::Background::Color(
+                            border_color.scale_alpha(0.15),
+                        ));
+                    }
+                    style
+                }
+            })
+            .on_press_maybe((!is_filtered).then_some(Message::ToggleView(active)));
+
+        let raw_btn = button(text("Raw").size(12))
+            .style(move |theme: &iced::Theme, status| {
+                if !is_filtered {
+                    iced::widget::button::primary(theme, status)
+                } else {
+                    let palette = theme.extended_palette();
+                    let border_color = palette.primary.base.color;
+                    let mut style = iced::widget::button::Style {
+                        background: None,
+                        text_color: border_color,
+                        border: iced::Border {
+                            color: border_color,
+                            width: 1.0,
+                            radius: 4.0.into(),
+                        },
+                        ..Default::default()
+                    };
+                    if matches!(status, iced::widget::button::Status::Hovered) {
+                        style.background = Some(iced::Background::Color(
+                            border_color.scale_alpha(0.15),
+                        ));
+                    }
+                    style
+                }
+            })
+            .on_press_maybe(is_filtered.then_some(Message::ToggleView(active)));
+
+        let tab_bar = row![filtered_btn, raw_btn].spacing(4);
+
         let toolbar = row![launch_btn, status_label, kill_btn].spacing(12);
 
-        let output_area = scrollable(text(&slot.output_text).size(13))
+        let output_content = match slot.output_view {
+            OutputView::Filtered => slot.content_text(),
+            OutputView::Raw => slot.raw_text(),
+        };
+
+        let output_area = scrollable(text(output_content).size(13))
             .anchor_bottom()
             .width(Length::Fill)
             .height(Length::Fill);
@@ -321,10 +476,13 @@ impl State {
             .on_input(move |v| Message::InputChanged(active, v))
             .on_submit(Message::InputSubmitted(active));
 
-        let right_panel = column![toolbar, output_area, input]
-            .spacing(8)
-            .width(Length::Fill)
-            .height(Length::Fill);
+        let status_bar = text(slot.status_text()).size(11);
+
+        let right_panel =
+            column![tab_bar, toolbar, output_area, input, rule::horizontal(1), status_bar]
+                .spacing(8)
+                .width(Length::Fill)
+                .height(Length::Fill);
 
         let content = row![
             slot_list,
@@ -422,27 +580,120 @@ mod tests {
     }
 
     #[test]
-    fn output_chunk_appends_stripped_text() {
+    fn output_chunk_feeds_vt100_parser() {
         let mut state = State::new(vec!["echo".into()]);
         let _ = state.update(Message::OutputChunk {
             slot: 0,
             data: b"\x1b[31mhello\x1b[0m".to_vec(),
         });
-        assert_eq!(state.slots[0].output_text, "hello");
+        // Verify through the display pipeline, not just raw screen.
+        let content = state.slots[0].content_text();
+        assert!(content.contains("hello"), "content_text should contain 'hello', got: {content:?}");
     }
 
     #[test]
-    fn output_truncation_at_cap() {
+    fn vt100_handles_cursor_movement() {
         let mut state = State::new(vec!["echo".into()]);
-        let big = vec![b'A'; OUTPUT_MAX_BYTES + 100];
+        // Write "AAAA", then cursor to row 1 col 1, overwrite with "BB"
         let _ = state.update(Message::OutputChunk {
             slot: 0,
-            data: big,
+            data: b"AAAA\x1b[1;1HBB".to_vec(),
         });
+        let content = state.slots[0].content_text();
+        assert!(content.contains("BBAA"), "expected 'BBAA', got: {content:?}");
+    }
+
+    #[test]
+    fn content_text_strips_banner_lines() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Simulate a banner with block characters followed by real content.
+        let data = "█▀▀ Logo Line\nActual content here\n";
+        let _ = state.update(Message::OutputChunk {
+            slot: 0,
+            data: data.as_bytes().to_vec(),
+        });
+        let content = state.slots[0].content_text();
         assert!(
-            state.slots[0].output_text.len() <= OUTPUT_MAX_BYTES,
-            "output_text should be capped at {OUTPUT_MAX_BYTES}, got {}",
-            state.slots[0].output_text.len()
+            !content.contains('█'),
+            "banner block chars should be stripped, got: {content:?}"
+        );
+        assert!(
+            content.contains("Actual content here"),
+            "real content should remain, got: {content:?}"
+        );
+    }
+
+    #[test]
+    fn status_text_detects_last_block() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Simulate: content, blank line, then a 2-line status block.
+        let data = "Main content\n\nStatus line 1\nStatus line 2";
+        let _ = state.update(Message::OutputChunk {
+            slot: 0,
+            data: data.as_bytes().to_vec(),
+        });
+        let status = state.slots[0].status_text();
+        assert!(
+            status.contains("Status line 1"),
+            "should contain status line 1, got: {status:?}"
+        );
+        assert!(
+            status.contains("Status line 2"),
+            "should contain status line 2, got: {status:?}"
+        );
+    }
+
+    #[test]
+    fn status_text_ignores_large_blocks() {
+        let mut state = State::new(vec!["echo".into()]);
+        // A block of 5 lines after a blank line should NOT be detected as status.
+        let data = "Header\n\nLine1\nLine2\nLine3\nLine4\nLine5";
+        let _ = state.update(Message::OutputChunk {
+            slot: 0,
+            data: data.as_bytes().to_vec(),
+        });
+        let status = state.slots[0].status_text();
+        assert!(
+            status.is_empty(),
+            "large trailing block should not be status, got: {status:?}"
+        );
+    }
+
+    #[test]
+    fn content_text_excludes_status_block() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Content followed by blank line followed by short status block.
+        let data = "Main content here\n\nBottom status";
+        let _ = state.update(Message::OutputChunk {
+            slot: 0,
+            data: data.as_bytes().to_vec(),
+        });
+        let content = state.slots[0].content_text();
+        let status = state.slots[0].status_text();
+        assert!(
+            content.contains("Main content"),
+            "content should have main text, got: {content:?}"
+        );
+        assert!(
+            !content.contains("Bottom status"),
+            "content should NOT have status bar, got: {content:?}"
+        );
+        assert!(
+            status.contains("Bottom status"),
+            "status should have status text, got: {status:?}"
+        );
+    }
+
+    #[test]
+    fn content_text_empty_when_idle() {
+        let state = State::new(vec!["echo".into()]);
+        assert!(
+            state.slots[0].content_text().is_empty(),
+            "idle slot should have empty content"
+        );
+        assert!(
+            state.slots[0].status_text().is_empty(),
+            "idle slot should have empty status"
         );
     }
 
@@ -493,7 +744,7 @@ mod tests {
 
         let _ = state.update(Message::SelectSlot(1));
         assert_eq!(state.active_slot, 1);
-        assert_eq!(state.slots[0].output_text, "slot0 output");
-        assert_eq!(state.slots[1].output_text, "slot1 output");
+        assert!(state.slots[0].content_text().contains("slot0 output"));
+        assert!(state.slots[1].content_text().contains("slot1 output"));
     }
 }

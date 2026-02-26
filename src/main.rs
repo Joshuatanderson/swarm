@@ -1,8 +1,6 @@
 mod pty;
 mod session;
 #[cfg(feature = "gui")]
-mod ansi;
-#[cfg(feature = "gui")]
 mod test_harness;
 #[cfg(feature = "gui")]
 mod ui;
@@ -44,7 +42,10 @@ fn main() -> anyhow::Result<()> {
         Commands::Wrap { cmd } => pty::wrap(cmd),
         Commands::Run { cmd } => run(cmd),
         #[cfg(feature = "gui")]
-        Commands::Ui { cmd } => ui::run(cmd),
+        Commands::Ui { cmd } => {
+            let cmd = if cmd.is_empty() { vec!["claude".into()] } else { cmd };
+            ui::run(cmd)
+        }
     }
 }
 
