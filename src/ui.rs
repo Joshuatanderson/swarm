@@ -296,7 +296,7 @@ impl State {
             Message::InputSubmitted(slot) => {
                 let s = &mut self.slots[slot];
                 if let Some(ref session) = s.session {
-                    let line = format!("{}\n", s.input_text);
+                    let line = format!("{}\r", s.input_text);
                     let _ = session.send(line.as_bytes());
                 }
                 s.input_text.clear();
