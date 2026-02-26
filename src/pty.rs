@@ -17,14 +17,14 @@ fn terminal_size() -> Result<(u16, u16)> {
 
 // ── Raw-mode RAII guard ───────────────────────────────────────────────────────
 
-struct RawModeGuard {
+pub(crate) struct RawModeGuard {
     saved: libc::termios,
 }
 
 impl RawModeGuard {
     /// Enter raw mode.  Returns `None` when stdin is not a TTY (e.g. tests,
     /// CI pipelines) so callers can skip the guard without errors.
-    fn enter() -> Result<Option<Self>> {
+    pub(crate) fn enter() -> Result<Option<Self>> {
         // Skip raw mode when stdin is not a real terminal.
         if unsafe { libc::isatty(libc::STDIN_FILENO) } == 0 {
             return Ok(None);
