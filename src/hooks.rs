@@ -95,7 +95,10 @@ fn update_settings(script_path: &Path) -> Result<()> {
     }
 
     // Append our entry to hooks.SessionStart (create the path if absent).
+    // `matcher` is required — an empty string matches all SessionStart events
+    // (startup, resume, clear, compact).
     let entry = serde_json::json!({
+        "matcher": "",
         "hooks": [{ "type": "command", "command": cmd }]
     });
 
@@ -132,11 +135,15 @@ fn hook_already_installed(settings: &serde_json::Value, cmd: &str) -> bool {
         .and_then(|v| v.as_array())
         .map(|groups| {
             groups.iter().any(|group| {
-                group
+                // Require both the correct command AND the matcher field —
+                // an entry missing matcher is malformed and should be replaced.
+                let has_matcher = group.get("matcher").is_some();
+                let has_command = group
                     .pointer("/hooks/0/command")
                     .and_then(|v| v.as_str())
                     .map(|c| c == cmd)
-                    .unwrap_or(false)
+                    .unwrap_or(false);
+                has_matcher && has_command
             })
         })
         .unwrap_or(false)
