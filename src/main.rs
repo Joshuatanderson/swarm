@@ -1,5 +1,7 @@
 mod pty;
 mod session;
+#[cfg(feature = "gui")]
+mod ui;
 
 use clap::{Parser, Subcommand};
 
@@ -23,6 +25,13 @@ enum Commands {
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
     },
+
+    /// Launch the Iced GUI for managing agents.
+    #[cfg(feature = "gui")]
+    Ui {
+        #[arg(trailing_var_arg = true)]
+        cmd: Vec<String>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -30,6 +39,8 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Wrap { cmd } => pty::wrap(cmd),
         Commands::Run { cmd } => run(cmd),
+        #[cfg(feature = "gui")]
+        Commands::Ui { cmd } => ui::run(cmd),
     }
 }
 

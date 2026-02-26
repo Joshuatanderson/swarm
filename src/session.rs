@@ -19,6 +19,11 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
+    /// Return the PID of the child process, if available.
+    pub fn pid(&self) -> Option<u32> {
+        self.child.process_id()
+    }
+
     /// Write raw bytes to the child's stdin (as if typed at the keyboard).
     pub fn send(&self, bytes: &[u8]) -> Result<()> {
         self.input_tx

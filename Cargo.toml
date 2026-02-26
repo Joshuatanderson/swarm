@@ -7,11 +7,17 @@ edition = "2021"
 name = "seshat-swarm"
 path = "src/main.rs"
 
+[features]
+default = []
+gui = ["dep:iced", "dep:futures"]
+
 [dependencies]
 clap         = { version = "4", features = ["derive"] }
 portable-pty = "0.9"
 libc         = "0.2"
 anyhow       = "1"
+iced         = { version = "0.14", optional = true }
+futures      = { version = "0.3",  optional = true }
 
 [profile.release]
 strip = true
