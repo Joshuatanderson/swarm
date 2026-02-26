@@ -1,4 +1,3 @@
-mod hooks;
 mod pty;
 mod session;
 
@@ -19,19 +18,11 @@ enum Commands {
         cmd: Vec<String>,
     },
 
-    /// Spawn a command via the session API, wait for the SessionStart hook,
-    /// then proxy stdin/stdout interactively.
-    ///
-    /// Requires `seshat-swarm install-hook` to be run once beforehand.
+    /// Spawn a command, wait for first output (ready signal), then proxy interactively.
     Run {
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
     },
-
-    /// Install the SessionStart hook into ~/.claude/settings.json.
-    ///
-    /// Run this once before using `seshat-swarm run`.
-    InstallHook,
 }
 
 fn main() -> anyhow::Result<()> {
@@ -39,7 +30,6 @@ fn main() -> anyhow::Result<()> {
     match cli.command {
         Commands::Wrap { cmd } => pty::wrap(cmd),
         Commands::Run { cmd } => run(cmd),
-        Commands::InstallHook => hooks::install(),
     }
 }
 
@@ -48,22 +38,27 @@ fn main() -> anyhow::Result<()> {
 fn run(cmd: Vec<String>) -> anyhow::Result<()> {
     use std::io::{Read, Write};
 
-    let (mut session, ready) = session::spawn(cmd)?;
+    let mut session = session::spawn(cmd)?;
 
-    eprintln!("seshat: waiting for SessionStart hook…");
-    let hook_json = ready.wait()?;
-    eprintln!("seshat: ready — {hook_json}");
-
-    // ── Interactive forwarding ────────────────────────────────────────────────
-    //
-    // Mirror what `wrap` does, but the I/O flows through the session channels
-    // rather than directly to the PTY fd.
+    // Block until the child produces its first output — it's rendering its UI
+    // and ready to accept input.  The chunk is buffered in the mpsc channel so
+    // nothing is lost regardless of when we enter raw mode.
+    let first = session
+        .output
+        .recv()
+        .map_err(|_| anyhow::anyhow!("child exited before producing any output"))?;
 
     let _raw_guard = pty::RawModeGuard::enter()?;
 
-    // Thread: drain session output → our stdout.
-    // take_output() moves the receiver into this thread while leaving the rest
-    // of `session` available for send() and wait() below.
+    // Forward the chunk we already received before starting the drain thread.
+    {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        out.write_all(&first)?;
+        out.flush()?;
+    }
+
+    // Thread: drain remaining session output → our stdout.
     let output = session.take_output();
     let stdout_thread = std::thread::spawn(move || {
         let stdout = std::io::stdout();
@@ -74,7 +69,7 @@ fn run(cmd: Vec<String>) -> anyhow::Result<()> {
         }
     });
 
-    // Main thread: our stdin → session input channel
+    // Main thread: our stdin → session input.
     let stdin = std::io::stdin();
     let mut inp = stdin.lock();
     let mut buf = [0u8; 256];
@@ -89,10 +84,8 @@ fn run(cmd: Vec<String>) -> anyhow::Result<()> {
         }
     }
 
-    drop(inp); // release stdin lock before wait
+    drop(inp);
     stdout_thread.join().ok();
-
     let code = session.wait()?;
-    // _raw_guard drops here — terminal restored before exit.
     std::process::exit(code as i32);
 }
