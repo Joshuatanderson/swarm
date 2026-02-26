@@ -6,3 +6,27 @@
   Always find the native hook, signal, or blocking primitive that the system
   provides. Examples: named pipes, condition variables, channels, fsevents —
   never `sleep()` or a deadline loop.
+
+# Decision points
+- At any architectural or approach decision point — especially where multiple
+  valid designs exist — stop and ask before proceeding. Do not guess or pick
+  silently. Examples: choice of IPC mechanism, threading model, data structure
+  for a buffer, API surface for a new module.
+
+# Workflow rules
+- Before starting, check whether a skill or /command already exists for the
+  task. Use it instead of reinventing via plan mode or Task agents.
+- When debugging, check config files and environment first before launching
+  multi-step investigations.
+- Keep generated output (docs, copy, comments) concise on the first pass.
+  Do not over-explain unless asked.
+- Focus on one task at a time. Do not address unrelated issues until the
+  current task is complete, tested, and committed.
+
+# Destructive / irreversible actions
+- Never run destructive or hard-to-reverse operations (file deletions, force
+  pushes, branch resets, deployments) without explicit user approval.
+- When in doubt about blast radius, describe the action and ask first.
+
+# Toolchain
+- `cargo` is not in shell PATH. Always use `~/.cargo/bin/cargo`.

@@ -6,18 +6,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 
+
 static FIFO_SEQ: AtomicU64 = AtomicU64::new(0);
-
-// ── Terminal size ─────────────────────────────────────────────────────────────
-
-fn terminal_size() -> (u16, u16) {
-    let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0 {
-        (ws.ws_col, ws.ws_row)
-    } else {
-        (80, 24)
-    }
-}
 
 // ── SessionHandle ─────────────────────────────────────────────────────────────
 
@@ -42,9 +32,13 @@ impl SessionHandle {
             .context("session input channel closed — child may have exited")
     }
 
-    /// Convenience wrapper: send a UTF-8 string.
-    pub fn send_str(&self, s: &str) -> Result<()> {
-        self.send(s.as_bytes())
+    /// Move the output receiver out of the handle so it can be given to a
+    /// display thread.  After this call, `handle.output` will never yield
+    /// further messages; all output arrives on the returned receiver.
+    pub fn take_output(&mut self) -> mpsc::Receiver<Vec<u8>> {
+        // Replace with a permanently-empty channel so the field stays valid.
+        let (_, empty) = mpsc::channel();
+        std::mem::replace(&mut self.output, empty)
     }
 
     /// Send SIGTERM to the child process.
@@ -167,7 +161,7 @@ pub fn spawn(cmd: Vec<String>) -> Result<(SessionHandle, ReadySignal)> {
     }
 
     // ── PTY + child ──────────────────────────────────────────────────────────
-    let (cols, rows) = terminal_size();
+    let (cols, rows) = crate::pty::terminal_size();
     let pty_system = native_pty_system();
     let pair = pty_system
         .openpty(PtySize { rows, cols, pixel_width: 0, pixel_height: 0 })

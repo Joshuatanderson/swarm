@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 // ── Hook script ───────────────────────────────────────────────────────────────
 
@@ -71,7 +71,7 @@ fn write_hook_script() -> Result<PathBuf> {
     Ok(path)
 }
 
-fn update_settings(script_path: &PathBuf) -> Result<()> {
+fn update_settings(script_path: &Path) -> Result<()> {
     let path = settings_path()?;
 
     let mut settings: serde_json::Value = if path.exists() {

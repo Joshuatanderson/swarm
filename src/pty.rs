@@ -4,14 +4,16 @@ use std::io::{Read, Write};
 
 // ── Terminal size ─────────────────────────────────────────────────────────────
 
-fn terminal_size() -> Result<(u16, u16)> {
+/// Returns the current terminal width and height in characters.
+///
+/// Falls back to 80×24 when stdout is not attached to a real terminal
+/// (e.g. when running under test or inside a pipe).
+pub(crate) fn terminal_size() -> (u16, u16) {
     let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-    let ret = unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) };
-    if ret == -1 {
-        // Fallback when not attached to a real terminal (e.g. tests, pipes).
-        Ok((80, 24))
+    if unsafe { libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0 {
+        (ws.ws_col, ws.ws_row)
     } else {
-        Ok((ws.ws_col, ws.ws_row))
+        (80, 24)
     }
 }
 
@@ -62,15 +64,15 @@ impl Drop for RawModeGuard {
 /// `std::process::exit`.  Terminal raw-mode is restored via RAII even on
 /// panic.
 ///
-/// # Stage-0 limitations
-/// - SIGWINCH is not yet forwarded (terminal resize won't reach the child).
-///   Add a self-pipe signal handler + `master.resize()` call for Stage 1.
-/// - The public surface is intentionally minimal: future stages will return
-///   an `mpsc::Receiver<Vec<u8>>` instead of writing directly to stdout.
+/// # Known limitations
+/// - SIGWINCH is not forwarded, so resizing the terminal window won't update
+///   the child's idea of the window size.  Planned for a future stage.
+/// - This function owns the full I/O loop and writes directly to stdout.
+///   For programmatic/GUI use, see `session::spawn()` which returns channels.
 pub fn wrap(cmd: Vec<String>) -> Result<()> {
     anyhow::ensure!(!cmd.is_empty(), "wrap: no command specified");
 
-    let (cols, rows) = terminal_size()?;
+    let (cols, rows) = terminal_size();
 
     let pty_system = native_pty_system();
     let pair = pty_system

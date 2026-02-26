@@ -61,27 +61,18 @@ fn run(cmd: Vec<String>) -> anyhow::Result<()> {
 
     let _raw_guard = pty::RawModeGuard::enter()?;
 
-    // Thread: drain session output channel → our stdout
-    let stdout_thread = {
-        let output = std::mem::replace(
-            // We can't move out of session.output directly because session is
-            // used after this point (for send + kill).  Work around by swapping
-            // the receiver out with a disconnected dummy.
-            &mut session.output,
-            {
-                let (_, rx) = std::sync::mpsc::channel();
-                rx
-            },
-        );
-        std::thread::spawn(move || {
-            let stdout = std::io::stdout();
-            let mut out = stdout.lock();
-            while let Ok(chunk) = output.recv() {
-                let _ = out.write_all(&chunk);
-                let _ = out.flush();
-            }
-        })
-    };
+    // Thread: drain session output → our stdout.
+    // take_output() moves the receiver into this thread while leaving the rest
+    // of `session` available for send() and wait() below.
+    let output = session.take_output();
+    let stdout_thread = std::thread::spawn(move || {
+        let stdout = std::io::stdout();
+        let mut out = stdout.lock();
+        while let Ok(chunk) = output.recv() {
+            let _ = out.write_all(&chunk);
+            let _ = out.flush();
+        }
+    });
 
     // Main thread: our stdin → session input channel
     let stdin = std::io::stdin();
