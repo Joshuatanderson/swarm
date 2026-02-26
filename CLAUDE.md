@@ -1,6 +1,12 @@
 # Style
 - All code should follow the Rust style guide
 
+## Claude subagents
+Your context window is extremely valuable and whenever something uses a large amount of context, you should mention this to the user and ensure they're aware of it. When you are investigating multiple possibilities, you should use sub-agents if it is feasible.
+
+## One-off scripts. 
+If something only needs to be done once, you can write a one-off script for it or use command-line tools. If something regularly needs to be done as part of the testing harness or as part of your workflow, you should make a script for it and validate the script manually and then use that in order to save yourself context windows. 
+
 # Design rules
 - Never use timeouts to wait for events. Timeouts are a sign of poor design.
   Always find the native hook, signal, or blocking primitive that the system

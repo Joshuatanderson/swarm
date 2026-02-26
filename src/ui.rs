@@ -478,8 +478,22 @@ impl State {
 
         let status_bar = text(slot.status_text()).size(11);
 
+        let byte_count = slot.output_log.len();
+        let byte_label = if byte_count < 1024 {
+            format!("[{byte_count} bytes received]")
+        } else if byte_count < 1024 * 1024 {
+            format!("[{:.1} KB received]", byte_count as f64 / 1024.0)
+        } else {
+            format!("[{:.1} MB received]", byte_count as f64 / (1024.0 * 1024.0))
+        };
+        let byte_indicator = text(byte_label).size(11);
+
+        let bottom_bar = row![status_bar, iced::widget::Space::new().width(Length::Fill), byte_indicator]
+            .spacing(8)
+            .width(Length::Fill);
+
         let right_panel =
-            column![tab_bar, toolbar, output_area, input, rule::horizontal(1), status_bar]
+            column![tab_bar, toolbar, output_area, input, rule::horizontal(1), bottom_bar]
                 .spacing(8)
                 .width(Length::Fill)
                 .height(Length::Fill);

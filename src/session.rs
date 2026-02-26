@@ -146,6 +146,9 @@ fn spawn_inner(cmd: Vec<String>, cols: u16, rows: u16) -> Result<SessionHandle> 
             if master_writer.write_all(&bytes).is_err() {
                 break;
             }
+            if master_writer.flush().is_err() {
+                break;
+            }
         }
     });
 
@@ -234,5 +237,142 @@ mod tests {
             "expected 'transferred' in output after take_output()"
         );
         handle.kill().ok();
+    }
+}
+
+// ── GUI-specific tests (spawn_sized) ─────────────────────────────────────────
+
+#[cfg(all(test, feature = "gui"))]
+mod gui_tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Test the spawn_sized → send() → output round-trip directly,
+    /// without Iced. This mirrors what the GUI does: spawn with
+    /// VT_COLS=120, VT_ROWS=24, then send input via handle.send().
+    #[test]
+    fn spawn_sized_cat_echo_round_trip() {
+        let mut handle = spawn_sized(
+            vec!["sh".into(), "-c".into(), "echo ready; exec cat".into()],
+            120,
+            24,
+        )
+        .expect("spawn_sized should succeed");
+
+        // Drain output until we see the "ready" signal.
+        let mut output = Vec::new();
+        loop {
+            let chunk = handle
+                .output
+                .recv_timeout(Duration::from_secs(5))
+                .expect("should receive ready signal from child");
+            output.extend(&chunk);
+            if String::from_utf8_lossy(&output).contains("ready") {
+                break;
+            }
+        }
+
+        // Now send input — cat should echo it back.
+        handle
+            .send(b"test123\r\n")
+            .expect("send() should succeed");
+
+        // Collect output until we see "test123" echoed back.
+        let mut echo_output = Vec::new();
+        loop {
+            match handle.output.recv_timeout(Duration::from_secs(5)) {
+                Ok(chunk) => {
+                    echo_output.extend(&chunk);
+                    let text = String::from_utf8_lossy(&echo_output);
+                    if text.contains("test123") {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let text = String::from_utf8_lossy(&echo_output);
+                    panic!(
+                        "timed out waiting for echo of 'test123'; got so far: {text:?}"
+                    );
+                }
+            }
+        }
+
+        let text = String::from_utf8_lossy(&echo_output);
+        assert!(
+            text.contains("test123"),
+            "expected echoed input 'test123', got: {text:?}"
+        );
+        handle.kill().ok();
+    }
+
+    /// Test that send() returns Ok when the channel is alive, and verify
+    /// the writer thread flushes data to the PTY master.
+    #[test]
+    fn spawn_sized_send_returns_ok_and_flushes() {
+        let mut handle = spawn_sized(
+            vec!["sh".into(), "-c".into(), "echo ready; exec cat".into()],
+            120,
+            24,
+        )
+        .expect("spawn_sized should succeed");
+
+        // Wait for ready signal.
+        let mut output = Vec::new();
+        loop {
+            let chunk = handle
+                .output
+                .recv_timeout(Duration::from_secs(5))
+                .expect("should receive ready signal");
+            output.extend(&chunk);
+            if String::from_utf8_lossy(&output).contains("ready") {
+                break;
+            }
+        }
+
+        // send() should return Ok when the child is alive.
+        let result = handle.send(b"ping\r\n");
+        assert!(
+            result.is_ok(),
+            "send() should return Ok, got: {:?}",
+            result.err()
+        );
+
+        // Verify the data actually made it through (cat echoes it back).
+        let mut echo_output = Vec::new();
+        loop {
+            match handle.output.recv_timeout(Duration::from_secs(5)) {
+                Ok(chunk) => {
+                    echo_output.extend(&chunk);
+                    if String::from_utf8_lossy(&echo_output).contains("ping") {
+                        break;
+                    }
+                }
+                Err(_) => {
+                    let text = String::from_utf8_lossy(&echo_output);
+                    panic!(
+                        "timed out waiting for echo of 'ping'; got so far: {text:?}"
+                    );
+                }
+            }
+        }
+
+        // After killing, send() should eventually fail (channel closes).
+        handle.kill().ok();
+        handle.wait().ok();
+        // The writer thread should notice the PTY is gone and exit,
+        // which closes the sync_channel. A subsequent send() should fail.
+        // Give it a moment for the writer thread to terminate.
+        let mut send_failed = false;
+        for _ in 0..20 {
+            if handle.send(b"after-kill\n").is_err() {
+                send_failed = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(
+            send_failed,
+            "send() should eventually fail after the child is killed"
+        );
     }
 }
