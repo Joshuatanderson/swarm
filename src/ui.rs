@@ -34,6 +34,7 @@ const UNIT_SELECTED_BORDER: f32 = 3.0;
 const UNIT_UNSELECTED_BORDER: f32 = 1.0;
 const FONT_UNIT_LABEL: f32 = 10.0;
 const KILL_ICON_SIZE: f32 = 24.0;
+const TAB_ICON_SIZE: f32 = 16.0;
 const GLOBAL_PADDING: f32 = 16.0;
 const RULE_THICKNESS: f32 = 1.0;
 
@@ -366,6 +367,8 @@ pub struct State {
     terrain_handle: image::Handle,
     villager_handle: image::Handle,
     kill_handle: image::Handle,
+    filtered_handle: image::Handle,
+    raw_handle: image::Handle,
 }
 
 impl State {
@@ -386,6 +389,12 @@ impl State {
             ),
             kill_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/icon_kill.png").as_slice(),
+            ),
+            filtered_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/icon_filtered.png").as_slice(),
+            ),
+            raw_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/icon_raw.png").as_slice(),
             ),
         }
     }
@@ -430,6 +439,7 @@ impl State {
             }
             Message::Kill(slot) => {
                 self.slots[slot].kill();
+                self.panel_open = false;
                 Task::none()
             }
             Message::OutputChunk { slot, data } => {
@@ -659,9 +669,26 @@ impl State {
                 .width(KILL_ICON_SIZE)
                 .height(KILL_ICON_SIZE),
         )
-        .style(|_theme, _status| iced::widget::button::Style {
-            background: None,
-            ..Default::default()
+        .style(|_theme, status| {
+            let red = iced::Color::from_rgb(0.8, 0.15, 0.15);
+            let mut style = iced::widget::button::Style {
+                background: None,
+                border: iced::Border {
+                    color: red,
+                    width: BORDER_WIDTH,
+                    radius: BORDER_RADIUS.into(),
+                },
+                ..Default::default()
+            };
+            if matches!(status, iced::widget::button::Status::Hovered) {
+                style.background = Some(iced::Background::Color(
+                    red.scale_alpha(HOVER_ALPHA),
+                ));
+            }
+            if matches!(status, iced::widget::button::Status::Disabled) {
+                style.border.color = red.scale_alpha(DISABLED_ALPHA);
+            }
+            style
         })
         .on_press_maybe(
             matches!(slot.status, AgentStatus::Ready(_)).then_some(Message::Kill(active)),
@@ -673,12 +700,32 @@ impl State {
 
     fn view_tab_bar(&self, active: usize, slot: &AgentSlot) -> Element<'_, Message> {
         let is_filtered = slot.output_view == OutputView::Filtered;
-        let filtered_btn = button(text("Filtered").size(FONT_SMALL))
-            .style(move |theme, status| toggle_style(is_filtered, theme, status))
-            .on_press_maybe((!is_filtered).then_some(Message::ToggleView(active)));
-        let raw_btn = button(text("Raw").size(FONT_SMALL))
-            .style(move |theme, status| toggle_style(!is_filtered, theme, status))
-            .on_press_maybe(is_filtered.then_some(Message::ToggleView(active)));
+        let filtered_btn = button(
+            row![
+                image(&self.filtered_handle)
+                    .content_fit(ContentFit::Contain)
+                    .width(TAB_ICON_SIZE)
+                    .height(TAB_ICON_SIZE),
+                text("Filtered").size(FONT_SMALL),
+            ]
+            .spacing(SPACING_TIGHT)
+            .align_y(iced::Alignment::Center),
+        )
+        .style(move |theme, status| toggle_style(is_filtered, theme, status))
+        .on_press_maybe((!is_filtered).then_some(Message::ToggleView(active)));
+        let raw_btn = button(
+            row![
+                image(&self.raw_handle)
+                    .content_fit(ContentFit::Contain)
+                    .width(TAB_ICON_SIZE)
+                    .height(TAB_ICON_SIZE),
+                text("Raw").size(FONT_SMALL),
+            ]
+            .spacing(SPACING_TIGHT)
+            .align_y(iced::Alignment::Center),
+        )
+        .style(move |theme, status| toggle_style(!is_filtered, theme, status))
+        .on_press_maybe(is_filtered.then_some(Message::ToggleView(active)));
         row![filtered_btn, raw_btn].spacing(SPACING_TIGHT).into()
     }
 
