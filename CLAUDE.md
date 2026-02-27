@@ -71,6 +71,7 @@ Project agents live in `.claude/agents/`. Use these before writing ad-hoc prompt
 - `e2e-writer` — writing new E2E tests using the UDS harness
 - `rust-tester` — test strategy, hard-to-deterministic tests, coverage gaps
 - `asset-search` — find files, URLs, config values, factual answers (haiku, cheap)
+- `audio-engineer` — audio analysis, processing, format conversion, rodio compatibility
 
 # Destructive / irreversible actions
 - Never run destructive or hard-to-reverse operations (file deletions, force
