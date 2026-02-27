@@ -1,6 +1,6 @@
 use iced::{
-    keyboard,
-    widget::{button, column, container, image, mouse_area, row, rule, scrollable, stack, text, text_editor},
+    clipboard, keyboard,
+    widget::{button, column, container, image, mouse_area, row, rule, scrollable, stack, text},
     ContentFit, Element, Length, Subscription, Task,
 };
 use rand::Rng;
@@ -52,11 +52,6 @@ const BORDER_WIDTH: f32 = 1.0;
 const HOVER_ALPHA: f32 = 0.15;
 const DISABLED_ALPHA: f32 = 0.3;
 const KILL_BUTTON_COLOR: iced::Color = iced::Color::from_rgb(0.8, 0.15, 0.15);
-const MUTE_BUTTON_BG: iced::Color = iced::Color::from_rgb(0.5, 0.5, 0.5);
-
-// Multi-line input area sizing (pixels).
-const INPUT_MIN_HEIGHT: f32 = 32.0;
-const INPUT_MAX_HEIGHT: f32 = 200.0; // ~8-10 lines of text before scrolling.
 
 // Channel buffer size for output streaming.
 const STREAM_BUFFER: usize = 32;
@@ -80,6 +75,9 @@ const BANNER_BLOCK_CHARS: &str = "▀▄█▌▐░▒▓";
 // block chars; slash command output has at most a few scattered special characters.
 const BANNER_DENSITY_THRESHOLD: f64 = 0.5;
 
+// Cursor display character (full block, same as standard terminal block cursor).
+const CURSOR_BLOCK: char = '█';
+
 // Byte formatting thresholds.
 const KB: usize = 1024;
 const MB: usize = 1024 * 1024;
@@ -94,8 +92,8 @@ pub enum Message {
     Kill(usize),
     OutputChunk { slot: usize, data: Vec<u8> },
     OutputDone(usize),
-    InputAction(usize, text_editor::Action),
-    InputSubmitted(usize),
+    PtyPaste,
+    PtyPasteResult(Option<String>),
     SendInput(usize, String),
     SelectSlot(usize),
     ClosePanel,
@@ -105,6 +103,7 @@ pub enum Message {
     PtyKeystroke(String),
     KeyboardIgnored,
     ToggleMute,
+    ToggleDeathCries,
     Quit,
 }
 
@@ -133,10 +132,14 @@ pub struct AgentSlot {
     session_mailbox: Arc<Mutex<Option<(crate::session::SessionHandle, Vec<u8>)>>>,
     output_log: Vec<u8>,
     vt_parser: vt100::Parser,
-    input_content: text_editor::Content,
     output_view: OutputView,
     log_file: Option<std::fs::File>,
     raw_log_cache: String,
+    content_cache: String,
+    status_cache: String,
+    display_cache: String,
+    content_start_row: usize,
+    content_end_row: usize,
 }
 
 impl AgentSlot {
@@ -155,10 +158,14 @@ impl AgentSlot {
             session_mailbox: Arc::new(Mutex::new(None)),
             output_log: Vec::new(),
             vt_parser: vt100::Parser::new(VT_ROWS, VT_COLS, VT_SCROLLBACK),
-            input_content: text_editor::Content::new(),
             output_view: OutputView::default(),
             log_file: None,
             raw_log_cache: String::new(),
+            content_cache: String::new(),
+            status_cache: String::new(),
+            display_cache: String::new(),
+            content_start_row: 0,
+            content_end_row: 0,
         }
     }
 
@@ -169,6 +176,18 @@ impl AgentSlot {
             let _ = f.write_all(data);
             let _ = f.flush();
         }
+        self.rebuild_caches();
+    }
+
+    /// Recompute content and status caches from the vt100 screen.  Called once
+    /// per `append_output` (i.e. per PTY chunk), not per frame or per message.
+    fn rebuild_caches(&mut self) {
+        let (text, start, end) = self.compute_content_range();
+        self.content_cache = text;
+        self.content_start_row = start;
+        self.content_end_row = end;
+        self.status_cache = self.compute_status_text();
+        self.display_cache = self.compute_display_text();
     }
 
     fn log_input(&mut self, data: &[u8]) {
@@ -180,11 +199,18 @@ impl AgentSlot {
         }
     }
 
-    fn content_text(&self) -> String {
+    fn content_text(&self) -> &str {
+        &self.content_cache
+    }
+
+    /// Returns (content_text, start_row, end_row) where rows are screen-relative
+    /// indices into the vt100 screen.  `end_row` is exclusive and already trimmed
+    /// of trailing blank lines.
+    fn compute_content_range(&self) -> (String, usize, usize) {
         let screen = self.vt_parser.screen().contents();
         let lines: Vec<&str> = screen.lines().collect();
         if lines.is_empty() {
-            return String::new();
+            return (String::new(), 0, 0);
         }
 
         // Skip the Claude Code ASCII art banner at the top.  Banner lines have a
@@ -211,10 +237,66 @@ impl AgentSlot {
         }
 
         if trimmed_end <= start {
-            return String::new();
+            return (String::new(), start, start);
         }
 
-        lines[start..trimmed_end].join("\n")
+        (lines[start..trimmed_end].join("\n"), start, trimmed_end)
+    }
+
+    /// Build content text with a visible cursor block character at positions
+    /// rendered with inverse video (SGR 7).  Claude Code hides the hardware
+    /// cursor and draws its own cursor by inverting the cell under the caret.
+    /// We detect those inverse-video cells and replace them with `CURSOR_BLOCK`
+    /// so the cursor is visible in our plain-text rendering.
+    fn compute_display_text(&self) -> String {
+        let screen = self.vt_parser.screen();
+
+        // Scan visible content rows for any inverse-video cell.  We only need
+        // the first one — Claude Code only inverts the single cursor cell.
+        let mut inverse_row: Option<usize> = None;
+        let mut inverse_col: Option<u16> = None;
+
+        for row in self.content_start_row..self.content_end_row {
+            for col in 0..VT_COLS {
+                if let Some(cell) = screen.cell(row as u16, col) {
+                    if cell.inverse() {
+                        inverse_row = Some(row);
+                        inverse_col = Some(col);
+                        break;
+                    }
+                }
+            }
+            if inverse_row.is_some() {
+                break;
+            }
+        }
+
+        let (Some(irow), Some(icol)) = (inverse_row, inverse_col) else {
+            return self.content_cache.clone();
+        };
+
+        let content_row = irow - self.content_start_row;
+        let ccol = icol as usize;
+        let mut lines: Vec<String> = self.content_cache.lines().map(String::from).collect();
+
+        if content_row < lines.len() {
+            let chars: Vec<char> = lines[content_row].chars().collect();
+            let mut new_line = String::with_capacity(chars.len() + 1);
+            if ccol < chars.len() {
+                new_line.extend(&chars[..ccol]);
+                new_line.push(CURSOR_BLOCK);
+                new_line.extend(&chars[ccol + 1..]);
+            } else {
+                new_line.push_str(&lines[content_row]);
+                for _ in chars.len()..ccol {
+                    new_line.push(' ');
+                }
+                new_line.push(CURSOR_BLOCK);
+            }
+            lines[content_row] = new_line;
+        }
+
+        lines.join("\n")
     }
 
     fn load_raw_log(&mut self) {
@@ -222,7 +304,11 @@ impl AgentSlot {
         self.raw_log_cache = std::fs::read_to_string(&path).unwrap_or_default();
     }
 
-    fn status_text(&self) -> String {
+    fn status_text(&self) -> &str {
+        &self.status_cache
+    }
+
+    fn compute_status_text(&self) -> String {
         let screen = self.vt_parser.screen().contents();
         let lines: Vec<&str> = screen.lines().collect();
         if lines.is_empty() {
@@ -246,6 +332,9 @@ impl AgentSlot {
         }
         self.output_log.clear();
         self.vt_parser = vt100::Parser::new(VT_ROWS, VT_COLS, VT_SCROLLBACK);
+        self.display_cache.clear();
+        self.content_start_row = 0;
+        self.content_end_row = 0;
         self.log_file = std::fs::File::create(
             std::env::temp_dir().join(format!("seshat-slot-{}.log", self.id)),
         )
@@ -328,6 +417,103 @@ impl AgentSlot {
 /// tab) begin.  If there are no trailing control chars, returns `bytes.len()`.
 fn ctrl_split_point(bytes: &[u8]) -> usize {
     bytes.len() - bytes.iter().rev().take_while(|&&b| b < 0x20 && b != b'\t').count()
+}
+
+/// Translate an Iced keyboard event into terminal byte sequence(s).
+///
+/// Returns `None` for GUI-reserved combos (Cmd+anything, Cmd+Alt+anything) and
+/// modifier-only presses (bare Shift, Ctrl, Alt, CapsLock, etc.).  Returns
+/// `Some(seq)` for everything the PTY should see.
+fn key_to_terminal_seq(
+    key: &keyboard::Key,
+    modifiers: keyboard::Modifiers,
+    text: Option<&str>,
+) -> Option<String> {
+    use keyboard::key::Named;
+
+    // Never forward Cmd combos — those belong to the GUI / OS.
+    if modifiers.command() {
+        return None;
+    }
+
+    // Ctrl+letter → control byte (0x01–0x1A).
+    // Ctrl+Space → NUL (0x00), used by some terminal programs.
+    if modifiers.control() {
+        if let keyboard::Key::Character(c) = key {
+            let ch = c.chars().next()?;
+            if ch.is_ascii_lowercase() {
+                let byte = (ch as u8) - b'a' + 1;
+                return Some(String::from(byte as char));
+            }
+        }
+        if let keyboard::Key::Named(keyboard::key::Named::Space) = key {
+            return Some(String::from('\0'));
+        }
+    }
+
+    // Named keys → ANSI escape sequences or single bytes.
+    if let keyboard::Key::Named(named) = key {
+        // Modifier-only keys produce no terminal output.
+        match named {
+            Named::Shift | Named::Control | Named::Alt | Named::Super
+            | Named::CapsLock | Named::NumLock | Named::ScrollLock | Named::Fn
+            | Named::Meta => return None,
+            _ => {}
+        }
+
+        // Keys with known ANSI sequences return immediately.
+        // Unrecognized named keys (e.g. Space) fall through to the
+        // text-field check below, where winit provides the character.
+        let seq: Option<&str> = match named {
+            Named::Space => Some(" "),
+            Named::Enter => Some("\r"),
+            Named::Backspace => Some("\x7f"),
+            Named::Tab if modifiers.shift() => Some("\x1b[Z"),
+            Named::Tab => Some("\t"),
+            Named::Escape => Some("\x1b"),
+            Named::Insert => Some("\x1b[2~"),
+            Named::Delete => Some("\x1b[3~"),
+            Named::ArrowUp => Some("\x1b[A"),
+            Named::ArrowDown => Some("\x1b[B"),
+            Named::ArrowRight => Some("\x1b[C"),
+            Named::ArrowLeft => Some("\x1b[D"),
+            Named::Home => Some("\x1b[H"),
+            Named::End => Some("\x1b[F"),
+            Named::PageUp => Some("\x1b[5~"),
+            Named::PageDown => Some("\x1b[6~"),
+            Named::F1 => Some("\x1bOP"),
+            Named::F2 => Some("\x1bOQ"),
+            Named::F3 => Some("\x1bOR"),
+            Named::F4 => Some("\x1bOS"),
+            Named::F5 => Some("\x1b[15~"),
+            Named::F6 => Some("\x1b[17~"),
+            Named::F7 => Some("\x1b[18~"),
+            Named::F8 => Some("\x1b[19~"),
+            Named::F9 => Some("\x1b[20~"),
+            Named::F10 => Some("\x1b[21~"),
+            Named::F11 => Some("\x1b[23~"),
+            Named::F12 => Some("\x1b[24~"),
+            _ => None,
+        };
+        if let Some(s) = seq {
+            return Some(s.into());
+        }
+        // Fall through to text field check for keys like Space.
+    }
+
+    // Printable characters — use the `text` field from winit (handles Shift,
+    // AltGr, dead keys, non-Latin layouts).  Alt+key prefixes with ESC.
+    if let Some(t) = text {
+        if !t.is_empty() {
+            return if modifiers.alt() {
+                Some(format!("\x1b{t}"))
+            } else {
+                Some(t.to_owned())
+            };
+        }
+    }
+
+    None
 }
 
 /// Returns `true` if a line looks like part of the Claude Code ASCII art banner.
@@ -491,10 +677,13 @@ pub struct State {
     kill_handle: image::Handle,
     filtered_handle: image::Handle,
     raw_handle: image::Handle,
-    audio: Option<crate::audio::AudioEngine>,
+    audio: crate::audio::AudioEngine,
     muted: bool,
     muted_handle: image::Handle,
     unmuted_handle: image::Handle,
+    death_cries_enabled: bool,
+    death_cries_handle: image::Handle,
+    death_cries_off_handle: image::Handle,
 }
 
 impl State {
@@ -508,7 +697,7 @@ impl State {
             panel_open: false,
             test_state: Arc::new(Mutex::new(crate::test_harness::TestState::new())),
             terrain_handle: image::Handle::from_bytes(
-                include_bytes!("../assets/terrain_desert.png").as_slice(),
+                include_bytes!("../assets/terrain_desert.jpg").as_slice(),
             ),
             villager_portrait_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_villager.png").as_slice(),
@@ -539,6 +728,13 @@ impl State {
             unmuted_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/icon_unmuted.png").as_slice(),
             ),
+            death_cries_enabled: false,
+            death_cries_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/icon_death_cries.png").as_slice(),
+            ),
+            death_cries_off_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/icon_death_cries_off.png").as_slice(),
+            ),
         }
     }
 
@@ -546,8 +742,10 @@ impl State {
         let mut ts = self.test_state.lock().unwrap();
         for (i, slot) in self.slots.iter().enumerate() {
             ts.slots[i].status = slot.status.clone();
-            ts.slots[i].output_log = slot.output_log.clone();
-            ts.slots[i].content_text = slot.content_text();
+            if ts.slots[i].output_log.len() != slot.output_log.len() {
+                ts.slots[i].output_log = slot.output_log.clone();
+            }
+            ts.slots[i].content_text = slot.content_text().to_owned();
         }
         ts.active_slot = self.active_slot;
     }
@@ -560,15 +758,14 @@ impl State {
             | Message::LaunchFailed(s)
             | Message::Kill(s)
             | Message::OutputDone(s)
-            | Message::InputAction(s, _)
-            | Message::InputSubmitted(s)
             | Message::ToggleView(s) => Some(*s),
             Message::OutputChunk { slot, .. } => Some(*slot),
             Message::SendInput(s, _) => Some(*s),
             Message::SelectSlot(_) | Message::ClosePanel | Message::SwitchSlot(_)
             | Message::SelectAnySlot | Message::PtyKeystroke(_)
+            | Message::PtyPaste | Message::PtyPasteResult(_)
             | Message::KeyboardIgnored | Message::ToggleMute
-            | Message::Quit => None,
+            | Message::ToggleDeathCries | Message::Quit => None,
         };
         if let Some(idx) = slot_idx {
             if idx >= self.slots.len() {
@@ -580,15 +777,11 @@ impl State {
             Message::Launch(slot) => self.slots[slot].launch(),
             Message::SessionSpawned(slot) => {
                 let task = self.slots[slot].session_spawned();
-                if matches!(self.slots[slot].status, AgentStatus::Ready(_)) {
-                    if !self.muted {
-                        if let Some(ref audio) = self.audio {
-                            audio.play_gendered(
-                                crate::audio::SoundCategory::Acknowledge,
-                                self.slots[slot].gender,
-                            );
-                        }
-                    }
+                if matches!(self.slots[slot].status, AgentStatus::Ready(_)) && !self.muted {
+                    self.audio.play_gendered(
+                        crate::audio::SoundCategory::Acknowledge,
+                        self.slots[slot].gender,
+                    );
                 }
                 task
             }
@@ -600,10 +793,8 @@ impl State {
                 let gender = self.slots[slot].gender;
                 self.slots[slot].kill();
                 self.panel_open = false;
-                if !self.muted {
-                    if let Some(ref audio) = self.audio {
-                        audio.play_gendered(crate::audio::SoundCategory::Death, gender);
-                    }
+                if !self.muted && self.death_cries_enabled {
+                    self.audio.play_gendered(crate::audio::SoundCategory::Death, gender);
                 }
                 Task::none()
             }
@@ -616,22 +807,16 @@ impl State {
                 self.slots[slot].status = AgentStatus::Idle;
                 Task::none()
             }
-            Message::InputAction(slot, action) => {
-                self.slots[slot].input_content.perform(action);
-                Task::none()
-            }
-            Message::InputSubmitted(slot) => {
-                let s = &mut self.slots[slot];
-                let input = s.input_content.text();
-                let gender = s.gender;
-                s.input_content = text_editor::Content::new();
-                if !self.muted {
-                    if let Some(ref audio) = self.audio {
-                        audio.play_gendered(crate::audio::SoundCategory::Action, gender);
-                    }
+            Message::PtyPaste => clipboard::read().map(Message::PtyPasteResult),
+            Message::PtyPasteResult(Some(text)) => {
+                let slot = self.active_slot;
+                if self.panel_open && self.slots[slot].session.is_some() {
+                    Task::done(Message::SendInput(slot, text))
+                } else {
+                    Task::none()
                 }
-                Task::done(Message::SendInput(slot, format!("{}\r", input)))
             }
+            Message::PtyPasteResult(None) => Task::none(),
             Message::SendInput(slot, data) => {
                 self.slots[slot].log_input(data.as_bytes());
                 if let Some(ref session) = self.slots[slot].session {
@@ -681,7 +866,7 @@ impl State {
             }
             Message::PtyKeystroke(seq) => {
                 let slot = self.active_slot;
-                if self.slots[slot].session.is_some() {
+                if self.panel_open && self.slots[slot].session.is_some() {
                     Task::done(Message::SendInput(slot, seq))
                 } else {
                     Task::none()
@@ -712,14 +897,16 @@ impl State {
                     }
                 };
                 if !self.muted {
-                    if let Some(ref audio) = self.audio {
-                        audio.play(crate::audio::SoundCategory::Ui);
-                    }
+                    self.audio.play(crate::audio::SoundCategory::Ui);
                 }
                 Task::none()
             }
             Message::ToggleMute => {
                 self.muted = !self.muted;
+                Task::none()
+            }
+            Message::ToggleDeathCries => {
+                self.death_cries_enabled = !self.death_cries_enabled;
                 Task::none()
             }
             // KeyboardIgnored is a no-op: skip sync_test_state() to avoid
@@ -739,6 +926,8 @@ impl State {
 
     fn subscription(&self) -> Subscription<Message> {
         keyboard::listen().map(|event| match event {
+            // ── GUI-reserved shortcuts (always intercepted) ─────────────
+            // Cmd+Alt+Arrow → cycle slots.
             keyboard::Event::KeyPressed {
                 key, modifiers, ..
             } if modifiers.command() && modifiers.alt() => match key {
@@ -750,37 +939,46 @@ impl State {
                 }
                 _ => Message::KeyboardIgnored,
             },
+            // Option+L → open/cycle slot panel.
             keyboard::Event::KeyPressed {
-                key: keyboard::Key::Character(c),
+                key: keyboard::Key::Character(ref c),
                 modifiers,
                 ..
-            } if c.as_ref() == "l" && modifiers.is_empty() => Message::SelectAnySlot,
+            } if c.as_ref() == "l" && modifiers.alt() && !modifiers.command() => {
+                Message::SelectAnySlot
+            }
             // Cmd+. → close panel.
             keyboard::Event::KeyPressed {
-                key: keyboard::Key::Character(c),
+                key: keyboard::Key::Character(ref c),
                 modifiers,
                 ..
             } if c.as_ref() == "." && modifiers.command() => Message::ClosePanel,
-            // Escape → forward to PTY (dismiss autocomplete / menus).
+            // Cmd+V → paste from clipboard.
             keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                key: keyboard::Key::Character(ref c),
                 modifiers,
                 ..
-            } if modifiers.is_empty() => Message::PtyKeystroke("\x1b".into()),
-            // Ctrl+C → forward to PTY (interrupt generation).
+            } if c.as_ref() == "v" && modifiers.command() => Message::PtyPaste,
+            // Cmd+M → toggle mute.
             keyboard::Event::KeyPressed {
-                key: keyboard::Key::Character(c),
+                key: keyboard::Key::Character(ref c),
                 modifiers,
                 ..
-            } if c.as_ref() == "c" && modifiers.control() => {
-                Message::PtyKeystroke("\x03".into())
+            } if c.as_ref() == "m" && modifiers.command() => Message::ToggleMute,
+
+            // ── PTY pass-through (everything else) ──────────────────────
+            keyboard::Event::KeyPressed {
+                ref key,
+                modifiers,
+                ref text,
+                ..
+            } => {
+                if let Some(seq) = key_to_terminal_seq(key, modifiers, text.as_deref()) {
+                    Message::PtyKeystroke(seq)
+                } else {
+                    Message::KeyboardIgnored
+                }
             }
-            // Shift+Tab → forward to PTY (cycle permission modes).
-            keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Tab),
-                modifiers,
-                ..
-            } if modifiers.shift() => Message::PtyKeystroke("\x1b[Z".into()),
             _ => Message::KeyboardIgnored,
         })
     }
@@ -799,7 +997,6 @@ impl State {
                 self.view_tab_bar(active, slot),
                 self.view_toolbar(active, slot),
                 self.view_output(slot),
-                self.view_input(active, slot),
                 rule::horizontal(RULE_THICKNESS),
                 self.view_bottom_bar(slot),
             ]
@@ -856,24 +1053,32 @@ impl State {
             .content_fit(ContentFit::Contain)
             .width(TOPBAR_ICON_SIZE)
             .height(TOPBAR_ICON_SIZE);
-        let muted = self.muted;
         let mute_btn = button(mute_icon)
             .on_press(Message::ToggleMute)
-            .style(move |theme: &iced::Theme, status| {
-                if muted {
-                    let mut appearance = outlined_style(theme, status);
-                    appearance.background = Some(iced::Background::Color(MUTE_BUTTON_BG));
-                    appearance
-                } else {
-                    outlined_style(theme, status)
-                }
-            })
+            .style(|theme: &iced::Theme, status| outlined_style(theme, status))
             .padding(SPACING_TIGHT);
+
+        let death_cry_icon_handle = if self.death_cries_enabled && !self.muted {
+            &self.death_cries_handle
+        } else {
+            &self.death_cries_off_handle
+        };
+        let death_cry_icon = image(death_cry_icon_handle)
+            .content_fit(ContentFit::Contain)
+            .width(TOPBAR_ICON_SIZE)
+            .height(TOPBAR_ICON_SIZE);
+        let mut death_cry_btn = button(death_cry_icon)
+            .style(|theme: &iced::Theme, status| outlined_style(theme, status))
+            .padding(SPACING_TIGHT);
+        if !self.muted {
+            death_cry_btn = death_cry_btn.on_press(Message::ToggleDeathCries);
+        }
 
         row![
             text("Seshat Swarm").size(FONT_TITLE),
             iced::widget::Space::new().width(Length::Fill),
             unit_group,
+            death_cry_btn,
             mute_btn,
         ]
         .spacing(SPACING_NORMAL)
@@ -1064,10 +1269,10 @@ impl State {
         row![filtered_btn, raw_btn].spacing(SPACING_TIGHT).into()
     }
 
-    fn view_output(&self, slot: &AgentSlot) -> Element<'_, Message> {
-        let content = match slot.output_view {
-            OutputView::Filtered => slot.content_text(),
-            OutputView::Raw => slot.raw_log_cache.clone(),
+    fn view_output<'a>(&self, slot: &'a AgentSlot) -> Element<'a, Message> {
+        let content: &str = match slot.output_view {
+            OutputView::Filtered => &slot.display_cache,
+            OutputView::Raw => &slot.raw_log_cache,
         };
         scrollable(text(content).size(FONT_BODY))
             .anchor_bottom()
@@ -1076,36 +1281,7 @@ impl State {
             .into()
     }
 
-    fn view_input<'a>(&'a self, active: usize, slot: &'a AgentSlot) -> Element<'a, Message> {
-        text_editor(&slot.input_content)
-            .placeholder("Type here and press Enter\u{2026}")
-            .on_action(move |action| Message::InputAction(active, action))
-            .key_binding(move |key_press| {
-                let is_enter = matches!(
-                    key_press.key,
-                    keyboard::Key::Named(keyboard::key::Named::Enter)
-                );
-                if is_enter {
-                    let insert_newline =
-                        key_press.modifiers.shift() || key_press.modifiers.alt();
-                    if insert_newline {
-                        Some(text_editor::Binding::Enter)
-                    } else {
-                        Some(text_editor::Binding::Custom(
-                            Message::InputSubmitted(active),
-                        ))
-                    }
-                } else {
-                    text_editor::Binding::from_key_press(key_press)
-                }
-            })
-            .height(Length::Shrink)
-            .min_height(INPUT_MIN_HEIGHT)
-            .max_height(INPUT_MAX_HEIGHT)
-            .into()
-    }
-
-    fn view_bottom_bar(&self, slot: &AgentSlot) -> Element<'_, Message> {
+    fn view_bottom_bar<'a>(&self, slot: &'a AgentSlot) -> Element<'a, Message> {
         let status = slot.status_text();
         let mode = detect_permission_mode(&status);
 
@@ -1429,15 +1605,6 @@ mod tests {
     }
 
     #[test]
-    fn input_submitted_clears_field() {
-        let mut state = State::new(vec!["echo".into()]);
-        state.slots[0].input_content = text_editor::Content::with_text("hello");
-        assert_eq!(state.slots[0].input_content.text(), "hello");
-        let _ = state.update(Message::InputSubmitted(0));
-        assert!(state.slots[0].input_content.text().is_empty());
-    }
-
-    #[test]
     fn slots_are_independent() {
         let mut state = State::new(vec!["cat".into()]);
 
@@ -1541,7 +1708,6 @@ mod tests {
         let _ = state.update(Message::Launch(99));
         let _ = state.update(Message::Kill(99));
         let _ = state.update(Message::OutputChunk { slot: 99, data: vec![1] });
-        let _ = state.update(Message::InputAction(99, text_editor::Action::Edit(text_editor::Edit::Insert('x'))));
         let _ = state.update(Message::SendInput(99, "x".into()));
         // If we got here without panicking, bounds check works.
         assert_eq!(state.slots[0].status, AgentStatus::Idle);
@@ -1687,5 +1853,241 @@ mod tests {
         let _ = state.update(Message::SelectAnySlot);
         assert!(state.panel_open, "panel should remain open");
         assert_eq!(state.active_slot, 1, "active_slot should be unchanged");
+    }
+
+    // ── key_to_terminal_seq tests ─────────────────────────────────────────
+
+    fn named_key(named: keyboard::key::Named) -> keyboard::Key {
+        keyboard::Key::Named(named)
+    }
+
+    fn char_key(c: &str) -> keyboard::Key {
+        keyboard::Key::Character(c.into())
+    }
+
+    fn no_mods() -> keyboard::Modifiers {
+        keyboard::Modifiers::empty()
+    }
+
+    #[test]
+    fn key_enter() {
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::Enter),
+            no_mods(),
+            None,
+        );
+        assert_eq!(seq.as_deref(), Some("\r"));
+    }
+
+    #[test]
+    fn key_backspace() {
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::Backspace),
+            no_mods(),
+            None,
+        );
+        assert_eq!(seq.as_deref(), Some("\x7f"));
+    }
+
+    #[test]
+    fn key_ctrl_c() {
+        let seq = key_to_terminal_seq(
+            &char_key("c"),
+            keyboard::Modifiers::CTRL,
+            Some("c"),
+        );
+        assert_eq!(seq.as_deref(), Some("\x03"));
+    }
+
+    #[test]
+    fn key_ctrl_a() {
+        let seq = key_to_terminal_seq(
+            &char_key("a"),
+            keyboard::Modifiers::CTRL,
+            Some("a"),
+        );
+        assert_eq!(seq.as_deref(), Some("\x01"));
+    }
+
+    #[test]
+    fn key_arrow_up() {
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::ArrowUp),
+            no_mods(),
+            None,
+        );
+        assert_eq!(seq.as_deref(), Some("\x1b[A"));
+    }
+
+    #[test]
+    fn key_arrow_down() {
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::ArrowDown),
+            no_mods(),
+            None,
+        );
+        assert_eq!(seq.as_deref(), Some("\x1b[B"));
+    }
+
+    #[test]
+    fn key_arrow_right() {
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::ArrowRight),
+            no_mods(),
+            None,
+        );
+        assert_eq!(seq.as_deref(), Some("\x1b[C"));
+    }
+
+    #[test]
+    fn key_arrow_left() {
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::ArrowLeft),
+            no_mods(),
+            None,
+        );
+        assert_eq!(seq.as_deref(), Some("\x1b[D"));
+    }
+
+    #[test]
+    fn key_escape() {
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::Escape),
+            no_mods(),
+            None,
+        );
+        assert_eq!(seq.as_deref(), Some("\x1b"));
+    }
+
+    #[test]
+    fn key_tab() {
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::Tab),
+            no_mods(),
+            None,
+        );
+        assert_eq!(seq.as_deref(), Some("\t"));
+    }
+
+    #[test]
+    fn key_shift_tab() {
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::Tab),
+            keyboard::Modifiers::SHIFT,
+            None,
+        );
+        assert_eq!(seq.as_deref(), Some("\x1b[Z"));
+    }
+
+    #[test]
+    fn key_printable_char() {
+        let seq = key_to_terminal_seq(
+            &char_key("a"),
+            no_mods(),
+            Some("a"),
+        );
+        assert_eq!(seq.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn key_printable_shifted() {
+        // Shift+a produces "A" in the text field.
+        let seq = key_to_terminal_seq(
+            &char_key("a"),
+            keyboard::Modifiers::SHIFT,
+            Some("A"),
+        );
+        assert_eq!(seq.as_deref(), Some("A"));
+    }
+
+    #[test]
+    fn key_alt_prefixes_with_esc() {
+        let seq = key_to_terminal_seq(
+            &char_key("x"),
+            keyboard::Modifiers::ALT,
+            Some("x"),
+        );
+        assert_eq!(seq.as_deref(), Some("\x1bx"));
+    }
+
+    #[test]
+    fn key_cmd_combo_returns_none() {
+        // Cmd+S should not produce terminal output.
+        let seq = key_to_terminal_seq(
+            &char_key("s"),
+            keyboard::Modifiers::COMMAND,
+            Some("s"),
+        );
+        assert!(seq.is_none(), "Cmd combos should be None");
+    }
+
+    #[test]
+    fn key_modifier_only_returns_none() {
+        // Bare Shift press produces no terminal output.
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::Shift),
+            keyboard::Modifiers::SHIFT,
+            None,
+        );
+        assert!(seq.is_none(), "modifier-only keys should be None");
+    }
+
+    #[test]
+    fn key_space() {
+        // Space is Named::Space in winit — must fall through to the text field.
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::Space),
+            no_mods(),
+            Some(" "),
+        );
+        assert_eq!(seq.as_deref(), Some(" "));
+    }
+
+    #[test]
+    fn key_delete() {
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::Delete),
+            no_mods(),
+            None,
+        );
+        assert_eq!(seq.as_deref(), Some("\x1b[3~"));
+    }
+
+    #[test]
+    fn key_home_end() {
+        assert_eq!(
+            key_to_terminal_seq(&named_key(keyboard::key::Named::Home), no_mods(), None).as_deref(),
+            Some("\x1b[H"),
+        );
+        assert_eq!(
+            key_to_terminal_seq(&named_key(keyboard::key::Named::End), no_mods(), None).as_deref(),
+            Some("\x1b[F"),
+        );
+    }
+
+    #[test]
+    fn key_f1() {
+        let seq = key_to_terminal_seq(
+            &named_key(keyboard::key::Named::F1),
+            no_mods(),
+            None,
+        );
+        assert_eq!(seq.as_deref(), Some("\x1bOP"));
+    }
+
+    #[test]
+    fn pty_keystroke_requires_panel_open() {
+        let mut state = State::new(vec!["cat".into()]);
+        state.slots[0].status = AgentStatus::Pending;
+        let h = crate::session::spawn(vec!["cat".into()]).unwrap();
+        *state.slots[0].session_mailbox.lock().unwrap() = Some((h, vec![]));
+        let _ = state.update(Message::SessionSpawned(0));
+        assert!(matches!(state.slots[0].status, AgentStatus::Ready(_)));
+
+        // Panel closed → keystroke should be silently dropped.
+        state.panel_open = false;
+        let _ = state.update(Message::PtyKeystroke("a".into()));
+        // No panic, no side effects — just confirm the session is still alive.
+        assert!(state.slots[0].session.is_some());
     }
 }
