@@ -102,3 +102,18 @@ set. If you change the launch sequence in any one of these, update the others:
 
 # Toolchain
 - `cargo` is not in shell PATH. Always use `~/.cargo/bin/cargo`.
+
+# 0 A.D. asset source
+- **Local clone**: `/Users/joshuaanderson/Desktop/code/0ad/` (sister directory)
+  - Cloned from **Gitea** — has LFS pointers that may not resolve (LFS objects
+    not always available). Binary files in the local clone may be 129-byte LFS
+    stubs instead of real data. Always verify with `file <path>` before using.
+- **Live repo**: https://gitea.wildfiregames.com/0ad/0ad (Gitea, canonical)
+- **GitHub mirror**: https://github.com/0ad/0ad (read-only)
+  - Does **not** use LFS — raw files are served directly. Use GitHub raw URLs
+    to fetch assets when the local clone has broken LFS pointers.
+  - Raw URL pattern: `https://raw.githubusercontent.com/0ad/0ad/master/<path>`
+- **Do not confuse Gitea and GitHub.** They are separate hosts with different
+  storage backends. The local clone is from Gitea, not GitHub.
+- Asset root: `binaries/data/mods/public/`
+- License: CC-BY-SA 3.0

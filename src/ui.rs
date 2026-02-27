@@ -64,6 +64,15 @@ const STREAM_BUFFER: usize = 32;
 // Status block detection: max lines that can be a status bar.
 const MAX_STATUS_LINES: usize = 3;
 
+// Permission mode badge.
+const MODE_BADGE_FONT: f32 = 12.0;
+const MODE_BADGE_PADDING: f32 = 4.0;
+const MODE_BADGE_RADIUS: f32 = 4.0;
+const MODE_PLAN_BG: iced::Color = iced::Color::from_rgb(0.83, 0.66, 0.0);
+const MODE_ACCEPT_BG: iced::Color = iced::Color::from_rgb(0.24, 0.65, 0.32);
+const MODE_BYPASS_BG: iced::Color = iced::Color::from_rgb(0.77, 0.21, 0.21);
+const MODE_TEXT_COLOR: iced::Color = iced::Color::WHITE;
+
 // Banner detection: block-drawing characters used in the Claude Code ASCII art logo.
 const BANNER_BLOCK_CHARS: &str = "▀▄█▌▐░▒▓";
 // Minimum fraction of non-whitespace characters that must be block-drawing characters
@@ -367,6 +376,60 @@ fn detect_status_block(lines: &[&str], min_start: usize) -> Option<usize> {
     } else {
         None
     }
+}
+
+/// Permission mode detected from the Claude Code status bar.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum PermissionMode {
+    Plan,
+    AcceptEdits,
+    BypassPermissions,
+}
+
+impl PermissionMode {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Plan => "PLAN MODE",
+            Self::AcceptEdits => "AUTO-ACCEPT",
+            Self::BypassPermissions => "BYPASS PERMISSIONS",
+        }
+    }
+
+    fn color(self) -> iced::Color {
+        match self {
+            Self::Plan => MODE_PLAN_BG,
+            Self::AcceptEdits => MODE_ACCEPT_BG,
+            Self::BypassPermissions => MODE_BYPASS_BG,
+        }
+    }
+}
+
+/// Detect the active permission mode from the Claude Code status bar text.
+fn detect_permission_mode(status: &str) -> Option<PermissionMode> {
+    // Check most dangerous mode first so it always wins.
+    if status.contains("bypass permissions on") {
+        Some(PermissionMode::BypassPermissions)
+    } else if status.contains("plan mode on") {
+        Some(PermissionMode::Plan)
+    } else if status.contains("accept edits on") {
+        Some(PermissionMode::AcceptEdits)
+    } else {
+        None
+    }
+}
+
+/// Filter the permission-mode line out of a status text block, so the badge
+/// and the raw text don't duplicate information.
+fn filter_mode_line(status: &str) -> String {
+    status
+        .lines()
+        .filter(|l| {
+            !l.contains("mode on")
+                && !l.contains("permissions on")
+                && !l.contains("edits on")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 /// Outlined button style: transparent background, primary-color border.
@@ -1043,7 +1106,9 @@ impl State {
     }
 
     fn view_bottom_bar(&self, slot: &AgentSlot) -> Element<'_, Message> {
-        let status_bar = text(slot.status_text()).size(FONT_TINY);
+        let status = slot.status_text();
+        let mode = detect_permission_mode(&status);
+
         let byte_count = slot.output_log.len();
         let byte_label = if byte_count < KB {
             format!("[{byte_count} bytes received]")
@@ -1053,10 +1118,52 @@ impl State {
             format!("[{:.1} MB received]", byte_count as f64 / MB as f64)
         };
         let byte_indicator = text(byte_label).size(FONT_TINY);
-        row![status_bar, iced::widget::Space::new().width(Length::Fill), byte_indicator]
+
+        if let Some(pm) = mode {
+            let remaining = filter_mode_line(&status);
+            let remaining = remaining.trim();
+
+            let badge = container(
+                text(pm.label())
+                    .size(MODE_BADGE_FONT)
+                    .color(MODE_TEXT_COLOR),
+            )
+            .style(move |_theme: &iced::Theme| container::Style {
+                background: Some(iced::Background::Color(pm.color())),
+                border: iced::Border {
+                    radius: MODE_BADGE_RADIUS.into(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .padding(MODE_BADGE_PADDING);
+
+            let hint = text("(Shift+Tab)").size(FONT_TINY);
+
+            let mut bar = row![badge, hint]
+                .spacing(SPACING_NORMAL)
+                .align_y(iced::Alignment::Center);
+
+            if !remaining.is_empty() {
+                bar = bar.push(text(remaining.to_owned()).size(FONT_TINY));
+            }
+
+            bar = bar
+                .push(iced::widget::Space::new().width(Length::Fill))
+                .push(byte_indicator);
+
+            bar.width(Length::Fill).into()
+        } else {
+            let status_bar = text(status).size(FONT_TINY);
+            row![
+                status_bar,
+                iced::widget::Space::new().width(Length::Fill),
+                byte_indicator
+            ]
             .spacing(SPACING_NORMAL)
             .width(Length::Fill)
             .into()
+        }
     }
 }
 
