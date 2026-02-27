@@ -238,6 +238,12 @@ mod tests {
         );
         handle.kill().ok();
     }
+
+    #[test]
+    fn spawn_empty_command_returns_error() {
+        let result = spawn(vec![]);
+        assert!(result.is_err(), "spawn with empty command should fail");
+    }
 }
 
 // ── GUI-specific tests (spawn_sized) ─────────────────────────────────────────

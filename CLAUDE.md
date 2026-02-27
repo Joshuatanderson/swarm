@@ -1,17 +1,40 @@
 # Style
 - All code should follow the Rust style guide
 
-## Claude subagents
-Your context window is extremely valuable and whenever something uses a large amount of context, you should mention this to the user and ensure they're aware of it. When you are investigating multiple possibilities, you should use sub-agents if it is feasible.
+## Rust conventions (project-specific)
+- RAII guards for stateful resources (`RawModeGuard`, log files) — enter on
+  construction, restore on Drop
+- Fallible construction: `fn enter() -> Option<Self>` (not Result when the
+  "error" is just "not applicable")
+- Test commands that produce output must stay alive: `sh -c "echo X; exec cat"`
+- `\r` (CR) for Enter in PTY input, not `\n` — matches real terminal behavior
+- Use `anyhow` for fallible returns in binaries, not custom error types
 
-## One-off scripts. 
-If something only needs to be done once, you can write a one-off script for it or use command-line tools. If something regularly needs to be done as part of the testing harness or as part of your workflow, you should make a script for it and validate the script manually and then use that in order to save yourself context windows. 
+## Claude subagents
+Your context window is extremely valuable and whenever something uses a large
+amount of context, you should mention this to the user and ensure they're aware
+of it. When you are investigating multiple possibilities, you should use
+sub-agents if it is feasible.
+
+## One-off scripts
+If something only needs to be done once, you can write a one-off script for it
+or use command-line tools. If something regularly needs to be done as part of
+the testing harness or as part of your workflow, you should make a script for it
+and validate the script manually and then use that in order to save context.
 
 # Design rules
 - Never use timeouts to wait for events. Timeouts are a sign of poor design.
   Always find the native hook, signal, or blocking primitive that the system
   provides. Examples: named pipes, condition variables, channels, fsevents —
   never `sleep()` or a deadline loop.
+
+## PTY input rule
+Trailing control chars (bytes < 0x20, except tab) MUST be split from text and
+deferred to the next event-loop tick via `Task::done(Message::SendInput(...))`.
+Raw-mode programs (Claude Code) only recognize control chars when they arrive as
+a separate `read()` event — back-to-back PTY writes get coalesced by the kernel.
+This split lives in `SendInput` (the universal input funnel), not per-caller.
+Never bypass this — it is the difference between input working and silently failing.
 
 # Decision points
 - At any architectural or approach decision point — especially where multiple
@@ -29,6 +52,13 @@ If something only needs to be done once, you can write a one-off script for it o
 - Focus on one task at a time. Do not address unrelated issues until the
   current task is complete, tested, and committed.
 
+# Custom agents
+Project agents live in `.claude/agents/`. Use these before writing ad-hoc prompts:
+- `pty-debugger` — PTY/terminal/raw-mode investigation
+- `iced-expert` — Iced 0.14 API questions and UI changes
+- `e2e-writer` — writing new E2E tests using the UDS harness
+- `rust-tester` — test strategy, hard-to-deterministic tests, coverage gaps
+
 # Destructive / irreversible actions
 - Never run destructive or hard-to-reverse operations (file deletions, force
   pushes, branch resets, deployments) without explicit user approval.
@@ -42,6 +72,20 @@ set. If you change the launch sequence in any one of these, update the others:
 - `launch.sh` — user-facing launcher (aliased as `swarm` in ~/.zshrc)
 - `tests/e2e_gui.rs` — `GuiProcess::spawn()`
 - `tests/real_claude.sh` — real-Claude E2E test
+
+# Testing quick reference
+```
+# Headless (no GUI, fast — 11 tests, ~1.5s):
+~/.cargo/bin/cargo test
+
+# GUI unit tests (no display needed — 23 tests, ~0.2s):
+~/.cargo/bin/cargo test --features gui --bin seshat-swarm
+
+# E2E (needs display — 5 tests, ~3s):
+~/.cargo/bin/cargo test --features gui --test e2e_gui
+
+# Pre-commit hook runs headless + GUI unit automatically.
+```
 
 # Toolchain
 - `cargo` is not in shell PATH. Always use `~/.cargo/bin/cargo`.

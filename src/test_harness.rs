@@ -72,13 +72,20 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
                 let _ = std::fs::remove_file(&path);
                 let listener = match UnixListener::bind(&path) {
                     Ok(l) => l,
-                    Err(_) => return,
+                    Err(e) => {
+                        eprintln!("[test-harness] failed to bind {path}: {e}");
+                        return;
+                    }
                 };
 
                 for stream_result in listener.incoming() {
                     let Ok(stream) = stream_result else { break };
 
-                    let reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                    let Ok(cloned) = stream.try_clone() else {
+                        eprintln!("[test-harness] stream try_clone failed");
+                        continue;
+                    };
+                    let reader = std::io::BufReader::new(cloned);
                     let mut writer = stream;
 
                     for line in reader.lines() {
@@ -91,24 +98,20 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
                         let parsed: Command = match serde_json::from_str(&line) {
                             Ok(c) => c,
                             Err(e) => {
-                                let resp = format!(
-                                    "{{\"error\":\"{}\"}}\n",
-                                    e.to_string().replace('"', "\\\"")
-                                );
-                                let _ = writer.write_all(resp.as_bytes());
-                                let _ = writer.flush();
+                                reply(&mut writer, &error_reply(&e.to_string()));
                                 continue;
                             }
                         };
 
                         if parsed.slot >= NUM_SLOTS {
-                            let resp = format!(
-                                "{{\"error\":\"slot {} out of range (max {})\"}}\n",
-                                parsed.slot,
-                                NUM_SLOTS - 1
+                            reply(
+                                &mut writer,
+                                &error_reply(&format!(
+                                    "slot {} out of range (max {})",
+                                    parsed.slot,
+                                    NUM_SLOTS - 1
+                                )),
                             );
-                            let _ = writer.write_all(resp.as_bytes());
-                            let _ = writer.flush();
                             continue;
                         }
 
@@ -143,35 +146,24 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
                                     AgentStatus::Pending => "pending",
                                     AgentStatus::Ready(_) => "ready",
                                 };
-                                let resp = format!("{{\"status\":\"{status_str}\"}}\n");
-                                let _ = writer.write_all(resp.as_bytes());
-                                let _ = writer.flush();
+                                reply(&mut writer, &format!("{{\"status\":\"{status_str}\"}}\n"));
                             }
                             "content" => {
                                 let hex = {
                                     let state = shared.lock().unwrap();
                                     hex_encode(state.slots[parsed.slot].content_text.as_bytes())
                                 };
-                                let resp = format!("{{\"content\":\"{hex}\"}}\n");
-                                let _ = writer.write_all(resp.as_bytes());
-                                let _ = writer.flush();
+                                reply(&mut writer, &format!("{{\"content\":\"{hex}\"}}\n"));
                             }
                             "output" => {
                                 let hex = {
                                     let state = shared.lock().unwrap();
                                     hex_encode(&state.slots[parsed.slot].output_log)
                                 };
-                                let resp = format!("{{\"output\":\"{hex}\"}}\n");
-                                let _ = writer.write_all(resp.as_bytes());
-                                let _ = writer.flush();
+                                reply(&mut writer, &format!("{{\"output\":\"{hex}\"}}\n"));
                             }
                             other => {
-                                let resp = format!(
-                                    "{{\"error\":\"unknown command: {}\"}}\n",
-                                    other.replace('"', "\\\"")
-                                );
-                                let _ = writer.write_all(resp.as_bytes());
-                                let _ = writer.flush();
+                                reply(&mut writer, &error_reply(&format!("unknown command: {other}")));
                             }
                         }
                     }
@@ -183,6 +175,18 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
             let _ = done_rx.await;
         },
     ))
+}
+
+/// Write a response line to the UDS client, logging on failure.
+fn reply(writer: &mut impl Write, resp: &str) {
+    if let Err(e) = writer.write_all(resp.as_bytes()).and_then(|_| writer.flush()) {
+        eprintln!("[test-harness] reply failed: {e}");
+    }
+}
+
+/// Format a JSON error response.
+fn error_reply(msg: &str) -> String {
+    format!("{{\"error\":\"{}\"}}\n", msg.replace('"', "\\\""))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

@@ -7,6 +7,19 @@
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::UnixStream;
 use std::process::{Child, Command};
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Monotonic counter for unique socket paths (safe under --test-threads=N).
+static TEST_ID: AtomicU32 = AtomicU32::new(0);
+
+fn unique_socket_path(label: &str) -> String {
+    let id = TEST_ID.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "{}/seshat-test-{label}-{}-{id}.sock",
+        std::env::temp_dir().display(),
+        std::process::id(),
+    )
+}
 
 /// Helper: connect to the UDS, retrying until the harness binds it.
 /// Uses filesystem polling (acceptable in test infrastructure).
@@ -37,9 +50,15 @@ fn query(writer: &mut impl Write, reader: &mut BufReader<UnixStream>, cmd: &str)
     line
 }
 
-fn get_status(writer: &mut UnixStream, reader: &mut BufReader<UnixStream>) -> String {
-    let resp = query(writer, reader, r#"{"cmd":"status"}"#);
-    // Extract status value from {"status":"..."}
+// ── Slot-aware helpers (all commands target a specific slot) ─────────────
+
+fn get_status(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    slot: usize,
+) -> String {
+    let cmd = format!(r#"{{"cmd":"status","slot":{slot}}}"#);
+    let resp = query(writer, reader, &cmd);
     resp.trim()
         .trim_start_matches(r#"{"status":""#)
         .trim_end_matches(r#""}"#)
@@ -49,18 +68,84 @@ fn get_status(writer: &mut UnixStream, reader: &mut BufReader<UnixStream>) -> St
 fn wait_for_status(
     writer: &mut UnixStream,
     reader: &mut BufReader<UnixStream>,
+    slot: usize,
     target: &str,
 ) {
-    // Poll status via request-response (not busy-waiting on I/O).
     for _ in 0..200 {
-        let status = get_status(writer, reader);
+        let status = get_status(writer, reader, slot);
         if status == target {
             return;
         }
         std::thread::sleep(std::time::Duration::from_millis(50));
     }
-    panic!("status never reached '{target}'");
+    panic!("slot {slot} status never reached '{target}'");
 }
+
+fn get_output(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    slot: usize,
+) -> String {
+    let cmd = format!(r#"{{"cmd":"output","slot":{slot}}}"#);
+    let resp = query(writer, reader, &cmd);
+    let hex = resp
+        .trim()
+        .trim_start_matches(r#"{"output":""#)
+        .trim_end_matches(r#""}"#)
+        .to_string();
+    String::from_utf8_lossy(&hex_decode(&hex)).to_string()
+}
+
+fn get_content(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    slot: usize,
+) -> String {
+    let cmd = format!(r#"{{"cmd":"content","slot":{slot}}}"#);
+    let resp = query(writer, reader, &cmd);
+    let hex = resp
+        .trim()
+        .trim_start_matches(r#"{"content":""#)
+        .trim_end_matches(r#""}"#)
+        .to_string();
+    String::from_utf8_lossy(&hex_decode(&hex)).to_string()
+}
+
+fn wait_for_output_contains(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    slot: usize,
+    target: &str,
+) {
+    for _ in 0..200 {
+        let output = get_output(writer, reader, slot);
+        if output.contains(target) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let output = get_output(writer, reader, slot);
+    panic!("slot {slot} output never contained '{target}', got: {output:?}");
+}
+
+fn wait_for_content_contains(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    slot: usize,
+    target: &str,
+) {
+    for _ in 0..200 {
+        let content = get_content(writer, reader, slot);
+        if content.contains(target) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let content = get_content(writer, reader, slot);
+    panic!("slot {slot} content never contained '{target}', got: {content:?}");
+}
+
+// ── GuiProcess ──────────────────────────────────────────────────────────
 
 struct GuiProcess {
     child: Child,
@@ -107,9 +192,11 @@ impl Drop for GuiProcess {
     }
 }
 
+// ── Tests ───────────────────────────────────────────────────────────────
+
 #[test]
 fn quit_closes_app() {
-    let socket_path = format!("/tmp/seshat-test-quit-{}.sock", std::process::id());
+    let socket_path = unique_socket_path("quit");
     let mut proc = GuiProcess::spawn(&["sh", "-c", "echo ready; exec cat"], &socket_path);
 
     let stream = connect_uds(&socket_path);
@@ -130,9 +217,7 @@ fn quit_closes_app() {
 
 #[test]
 fn launch_echo_and_verify_output() {
-    let socket_path = format!("/tmp/seshat-test-{}.sock", std::process::id());
-    // Use "echo hello; cat" so the process stays alive for status polling.
-    // Plain `echo` finishes so fast the entire cycle races past the test.
+    let socket_path = unique_socket_path("echo");
     let _proc = GuiProcess::spawn(&["sh", "-c", "echo hello; exec cat"], &socket_path);
 
     let stream = connect_uds(&socket_path);
@@ -140,24 +225,24 @@ fn launch_echo_and_verify_output() {
     let mut reader = BufReader::new(stream);
 
     // Initial status should be idle.
-    let status = get_status(&mut writer, &mut reader);
+    let status = get_status(&mut writer, &mut reader, 0);
     assert_eq!(status, "idle", "expected idle on start, got {status}");
 
     // Launch the agent (fire-and-forget, no response).
     fire(&mut writer, r#"{"cmd":"launch"}"#);
 
     // Wait for ready — the first output chunk ("hello\n") triggers it.
-    wait_for_status(&mut writer, &mut reader, "ready");
+    wait_for_status(&mut writer, &mut reader, 0, "ready");
 
     // Verify raw output contains "hello".
-    let output = get_output(&mut writer, &mut reader);
+    let output = get_output(&mut writer, &mut reader, 0);
     assert!(
         output.contains("hello"),
         "expected raw output to contain 'hello', got: {output:?}"
     );
 
     // Verify the display pipeline (content_text) also contains "hello".
-    let content = get_content(&mut writer, &mut reader);
+    let content = get_content(&mut writer, &mut reader, 0);
     assert!(
         content.contains("hello"),
         "expected displayed content to contain 'hello', got: {content:?}"
@@ -165,14 +250,12 @@ fn launch_echo_and_verify_output() {
 
     // Clean up: kill the lingering cat.
     fire(&mut writer, r#"{"cmd":"kill"}"#);
-    wait_for_status(&mut writer, &mut reader, "idle");
+    wait_for_status(&mut writer, &mut reader, 0, "idle");
 }
 
 #[test]
 fn launch_and_kill_cat() {
-    let socket_path = format!("/tmp/seshat-test-kill-{}.sock", std::process::id());
-    // cat alone produces no output, so the ready-signal would never fire.
-    // Use sh to echo first (satisfies ready signal), then block on cat.
+    let socket_path = unique_socket_path("kill");
     let _proc = GuiProcess::spawn(&["sh", "-c", "echo ready; exec cat"], &socket_path);
 
     let stream = connect_uds(&socket_path);
@@ -183,73 +266,18 @@ fn launch_and_kill_cat() {
     fire(&mut writer, r#"{"cmd":"launch"}"#);
 
     // Wait for ready.
-    wait_for_status(&mut writer, &mut reader, "ready");
+    wait_for_status(&mut writer, &mut reader, 0, "ready");
 
     // Kill it (fire-and-forget).
     fire(&mut writer, r#"{"cmd":"kill"}"#);
 
     // Wait for idle.
-    wait_for_status(&mut writer, &mut reader, "idle");
-}
-
-fn get_output(writer: &mut UnixStream, reader: &mut BufReader<UnixStream>) -> String {
-    let resp = query(writer, reader, r#"{"cmd":"output"}"#);
-    let hex = resp
-        .trim()
-        .trim_start_matches(r#"{"output":""#)
-        .trim_end_matches(r#""}"#)
-        .to_string();
-    String::from_utf8_lossy(&hex_decode(&hex)).to_string()
-}
-
-/// Get the processed display content (what the GUI actually shows).
-fn get_content(writer: &mut UnixStream, reader: &mut BufReader<UnixStream>) -> String {
-    let resp = query(writer, reader, r#"{"cmd":"content"}"#);
-    let hex = resp
-        .trim()
-        .trim_start_matches(r#"{"content":""#)
-        .trim_end_matches(r#""}"#)
-        .to_string();
-    String::from_utf8_lossy(&hex_decode(&hex)).to_string()
-}
-
-/// Wait for output to contain a target substring.
-fn wait_for_output_contains(
-    writer: &mut UnixStream,
-    reader: &mut BufReader<UnixStream>,
-    target: &str,
-) {
-    for _ in 0..200 {
-        let output = get_output(writer, reader);
-        if output.contains(target) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let output = get_output(writer, reader);
-    panic!("output never contained '{target}', got: {output:?}");
-}
-
-/// Wait for displayed content (content_text) to contain a target substring.
-fn wait_for_content_contains(
-    writer: &mut UnixStream,
-    reader: &mut BufReader<UnixStream>,
-    target: &str,
-) {
-    for _ in 0..200 {
-        let content = get_content(writer, reader);
-        if content.contains(target) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let content = get_content(writer, reader);
-    panic!("content never contained '{target}', got: {content:?}");
+    wait_for_status(&mut writer, &mut reader, 0, "idle");
 }
 
 #[test]
 fn cat_echo_round_trip() {
-    let socket_path = format!("/tmp/seshat-test-cat-{}.sock", std::process::id());
+    let socket_path = unique_socket_path("cat");
     let _proc = GuiProcess::spawn(&["sh", "-c", "echo ready; exec cat"], &socket_path);
 
     let stream = connect_uds(&socket_path);
@@ -258,7 +286,7 @@ fn cat_echo_round_trip() {
 
     // Launch and wait for ready.
     fire(&mut writer, r#"{"cmd":"launch"}"#);
-    wait_for_status(&mut writer, &mut reader, "ready");
+    wait_for_status(&mut writer, &mut reader, 0, "ready");
 
     // Send input to cat — it should echo it back.
     fire(
@@ -267,112 +295,17 @@ fn cat_echo_round_trip() {
     );
 
     // Wait for the echoed input to appear in both raw output and display content.
-    wait_for_output_contains(&mut writer, &mut reader, "hello from test");
-    wait_for_content_contains(&mut writer, &mut reader, "hello from test");
+    wait_for_output_contains(&mut writer, &mut reader, 0, "hello from test");
+    wait_for_content_contains(&mut writer, &mut reader, 0, "hello from test");
 
     // Clean up.
     fire(&mut writer, r#"{"cmd":"kill"}"#);
-    wait_for_status(&mut writer, &mut reader, "idle");
-}
-
-// ── Slot-targeted helpers ─────────────────────────────────────────────────
-
-fn get_status_slot(
-    writer: &mut UnixStream,
-    reader: &mut BufReader<UnixStream>,
-    slot: usize,
-) -> String {
-    let cmd = format!(r#"{{"cmd":"status","slot":{slot}}}"#);
-    let resp = query(writer, reader, &cmd);
-    resp.trim()
-        .trim_start_matches(r#"{"status":""#)
-        .trim_end_matches(r#""}"#)
-        .to_string()
-}
-
-fn wait_for_status_slot(
-    writer: &mut UnixStream,
-    reader: &mut BufReader<UnixStream>,
-    slot: usize,
-    target: &str,
-) {
-    for _ in 0..200 {
-        let status = get_status_slot(writer, reader, slot);
-        if status == target {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    panic!("slot {slot} status never reached '{target}'");
-}
-
-fn get_output_slot(
-    writer: &mut UnixStream,
-    reader: &mut BufReader<UnixStream>,
-    slot: usize,
-) -> String {
-    let cmd = format!(r#"{{"cmd":"output","slot":{slot}}}"#);
-    let resp = query(writer, reader, &cmd);
-    let hex = resp
-        .trim()
-        .trim_start_matches(r#"{"output":""#)
-        .trim_end_matches(r#""}"#)
-        .to_string();
-    String::from_utf8_lossy(&hex_decode(&hex)).to_string()
-}
-
-fn get_content_slot(
-    writer: &mut UnixStream,
-    reader: &mut BufReader<UnixStream>,
-    slot: usize,
-) -> String {
-    let cmd = format!(r#"{{"cmd":"content","slot":{slot}}}"#);
-    let resp = query(writer, reader, &cmd);
-    let hex = resp
-        .trim()
-        .trim_start_matches(r#"{"content":""#)
-        .trim_end_matches(r#""}"#)
-        .to_string();
-    String::from_utf8_lossy(&hex_decode(&hex)).to_string()
-}
-
-fn wait_for_output_slot_contains(
-    writer: &mut UnixStream,
-    reader: &mut BufReader<UnixStream>,
-    slot: usize,
-    target: &str,
-) {
-    for _ in 0..200 {
-        let output = get_output_slot(writer, reader, slot);
-        if output.contains(target) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let output = get_output_slot(writer, reader, slot);
-    panic!("slot {slot} output never contained '{target}', got: {output:?}");
-}
-
-fn wait_for_content_slot_contains(
-    writer: &mut UnixStream,
-    reader: &mut BufReader<UnixStream>,
-    slot: usize,
-    target: &str,
-) {
-    for _ in 0..200 {
-        let content = get_content_slot(writer, reader, slot);
-        if content.contains(target) {
-            return;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    let content = get_content_slot(writer, reader, slot);
-    panic!("slot {slot} content never contained '{target}', got: {content:?}");
+    wait_for_status(&mut writer, &mut reader, 0, "idle");
 }
 
 #[test]
 fn dual_instance_independent_output() {
-    let socket_path = format!("/tmp/seshat-test-dual-{}.sock", std::process::id());
+    let socket_path = unique_socket_path("dual");
     let _proc = GuiProcess::spawn(&["sh", "-c", "echo ready; exec cat"], &socket_path);
 
     let stream = connect_uds(&socket_path);
@@ -381,11 +314,11 @@ fn dual_instance_independent_output() {
 
     // Launch slot 0.
     fire(&mut writer, r#"{"cmd":"launch","slot":0}"#);
-    wait_for_status_slot(&mut writer, &mut reader, 0, "ready");
+    wait_for_status(&mut writer, &mut reader, 0, "ready");
 
     // Launch slot 1.
     fire(&mut writer, r#"{"cmd":"launch","slot":1}"#);
-    wait_for_status_slot(&mut writer, &mut reader, 1, "ready");
+    wait_for_status(&mut writer, &mut reader, 1, "ready");
 
     // Send different inputs to each slot.
     fire(
@@ -398,20 +331,20 @@ fn dual_instance_independent_output() {
     );
 
     // Verify each slot got its own output (raw and displayed).
-    wait_for_output_slot_contains(&mut writer, &mut reader, 0, "alpha");
-    wait_for_output_slot_contains(&mut writer, &mut reader, 1, "bravo");
-    wait_for_content_slot_contains(&mut writer, &mut reader, 0, "alpha");
-    wait_for_content_slot_contains(&mut writer, &mut reader, 1, "bravo");
+    wait_for_output_contains(&mut writer, &mut reader, 0, "alpha");
+    wait_for_output_contains(&mut writer, &mut reader, 1, "bravo");
+    wait_for_content_contains(&mut writer, &mut reader, 0, "alpha");
+    wait_for_content_contains(&mut writer, &mut reader, 1, "bravo");
 
     // Kill slot 0 — slot 1 should still be ready.
     fire(&mut writer, r#"{"cmd":"kill","slot":0}"#);
-    wait_for_status_slot(&mut writer, &mut reader, 0, "idle");
-    let s1 = get_status_slot(&mut writer, &mut reader, 1);
+    wait_for_status(&mut writer, &mut reader, 0, "idle");
+    let s1 = get_status(&mut writer, &mut reader, 1);
     assert_eq!(s1, "ready", "slot 1 should still be ready after killing slot 0");
 
     // Clean up slot 1.
     fire(&mut writer, r#"{"cmd":"kill","slot":1}"#);
-    wait_for_status_slot(&mut writer, &mut reader, 1, "idle");
+    wait_for_status(&mut writer, &mut reader, 1, "idle");
 }
 
 fn hex_decode(hex: &str) -> Vec<u8> {

@@ -129,7 +129,7 @@ impl AgentSlot {
     }
 
     fn load_raw_log(&mut self) {
-        let path = format!("/tmp/seshat-slot-{}.log", self.id);
+        let path = std::env::temp_dir().join(format!("seshat-slot-{}.log", self.id));
         self.raw_log_cache = std::fs::read_to_string(&path).unwrap_or_default();
     }
 
@@ -157,8 +157,10 @@ impl AgentSlot {
         }
         self.output_log.clear();
         self.vt_parser = vt100::Parser::new(VT_ROWS, VT_COLS, VT_SCROLLBACK);
-        self.log_file = std::fs::File::create(format!("/tmp/seshat-slot-{}.log", self.id))
-            .ok();
+        self.log_file = std::fs::File::create(
+            std::env::temp_dir().join(format!("seshat-slot-{}.log", self.id)),
+        )
+        .ok();
         self.status = AgentStatus::Pending;
         let cmd = self.cmd.clone();
         let mailbox = self.session_mailbox.clone();
@@ -231,6 +233,14 @@ impl AgentSlot {
     }
 }
 
+/// Compute the split point for trailing control characters in PTY input.
+///
+/// Returns the byte index where trailing control chars (bytes < 0x20, excluding
+/// tab) begin.  If there are no trailing control chars, returns `bytes.len()`.
+fn ctrl_split_point(bytes: &[u8]) -> usize {
+    bytes.len() - bytes.iter().rev().take_while(|&&b| b < 0x20 && b != b'\t').count()
+}
+
 /// Detect the status bar as the last non-blank block (≤3 lines) preceded by a
 /// blank line.  Returns the starting line index of the status block, or `None`
 /// if no such block exists.  `min_start` is the earliest line index to consider
@@ -257,6 +267,50 @@ fn detect_status_block(lines: &[&str], min_start: usize) -> Option<usize> {
         Some(block_start)
     } else {
         None
+    }
+}
+
+/// Outlined button style: transparent background, primary-color border.
+/// Used for inactive slot selectors and toggle buttons.
+fn outlined_style(
+    theme: &iced::Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    let palette = theme.extended_palette();
+    let border_color = palette.primary.base.color;
+    let text_color = palette.primary.base.text;
+    let mut style = iced::widget::button::Style {
+        background: None,
+        text_color: border_color,
+        border: iced::Border {
+            color: border_color,
+            width: 1.0,
+            radius: 4.0.into(),
+        },
+        ..Default::default()
+    };
+    if matches!(status, iced::widget::button::Status::Hovered) {
+        style.background = Some(iced::Background::Color(
+            border_color.scale_alpha(0.15),
+        ));
+    }
+    if matches!(status, iced::widget::button::Status::Disabled) {
+        style.text_color = text_color.scale_alpha(0.3);
+        style.border.color = text_color.scale_alpha(0.3);
+    }
+    style
+}
+
+/// Toggle button style: primary when `active`, outlined otherwise.
+fn toggle_style(
+    active: bool,
+    theme: &iced::Theme,
+    status: iced::widget::button::Status,
+) -> iced::widget::button::Style {
+    if active {
+        iced::widget::button::primary(theme, status)
+    } else {
+        outlined_style(theme, status)
     }
 }
 
@@ -352,8 +406,7 @@ impl State {
                     // ensures the PTY flushes the text before the control
                     // char arrives — no sleeps, just event-loop yield.
                     let bytes = data.as_bytes();
-                    let split = bytes.len()
-                        - bytes.iter().rev().take_while(|&&b| b < 0x20 && b != b'\t').count();
+                    let split = ctrl_split_point(bytes);
                     if split > 0 && split < bytes.len() {
                         let _ = session.send(&bytes[..split]);
                         let tail = String::from_utf8_lossy(&bytes[split..]).into_owned();
@@ -415,36 +468,7 @@ impl State {
             let is_active = s.id == active;
             let btn = button(text(label).size(13))
                 .width(Length::Fill)
-                .style(move |theme: &iced::Theme, status| {
-                    if is_active {
-                        iced::widget::button::primary(theme, status)
-                    } else {
-                        // Outlined style: transparent bg, primary-color border.
-                        let palette = theme.extended_palette();
-                        let border_color = palette.primary.base.color;
-                        let text_color = palette.primary.base.text;
-                        let mut style = iced::widget::button::Style {
-                            background: None,
-                            text_color: border_color,
-                            border: iced::Border {
-                                color: border_color,
-                                width: 1.0,
-                                radius: 4.0.into(),
-                            },
-                            ..Default::default()
-                        };
-                        if matches!(status, iced::widget::button::Status::Hovered) {
-                            style.background = Some(iced::Background::Color(
-                                border_color.scale_alpha(0.15),
-                            ));
-                        }
-                        if matches!(status, iced::widget::button::Status::Disabled) {
-                            style.text_color = text_color.scale_alpha(0.3);
-                            style.border.color = text_color.scale_alpha(0.3);
-                        }
-                        style
-                    }
-                });
+                .style(move |theme, status| toggle_style(is_active, theme, status));
             let btn = btn.on_press(Message::SelectSlot(s.id));
             slot_list = slot_list.push(btn);
         }
@@ -467,57 +491,11 @@ impl State {
         // Tab bar: Filtered / Raw toggle.
         let is_filtered = slot.output_view == OutputView::Filtered;
         let filtered_btn = button(text("Filtered").size(12))
-            .style(move |theme: &iced::Theme, status| {
-                if is_filtered {
-                    iced::widget::button::primary(theme, status)
-                } else {
-                    let palette = theme.extended_palette();
-                    let border_color = palette.primary.base.color;
-                    let mut style = iced::widget::button::Style {
-                        background: None,
-                        text_color: border_color,
-                        border: iced::Border {
-                            color: border_color,
-                            width: 1.0,
-                            radius: 4.0.into(),
-                        },
-                        ..Default::default()
-                    };
-                    if matches!(status, iced::widget::button::Status::Hovered) {
-                        style.background = Some(iced::Background::Color(
-                            border_color.scale_alpha(0.15),
-                        ));
-                    }
-                    style
-                }
-            })
+            .style(move |theme, status| toggle_style(is_filtered, theme, status))
             .on_press_maybe((!is_filtered).then_some(Message::ToggleView(active)));
 
         let raw_btn = button(text("Raw").size(12))
-            .style(move |theme: &iced::Theme, status| {
-                if !is_filtered {
-                    iced::widget::button::primary(theme, status)
-                } else {
-                    let palette = theme.extended_palette();
-                    let border_color = palette.primary.base.color;
-                    let mut style = iced::widget::button::Style {
-                        background: None,
-                        text_color: border_color,
-                        border: iced::Border {
-                            color: border_color,
-                            width: 1.0,
-                            radius: 4.0.into(),
-                        },
-                        ..Default::default()
-                    };
-                    if matches!(status, iced::widget::button::Status::Hovered) {
-                        style.background = Some(iced::Background::Color(
-                            border_color.scale_alpha(0.15),
-                        ));
-                    }
-                    style
-                }
-            })
+            .style(move |theme, status| toggle_style(!is_filtered, theme, status))
             .on_press_maybe(is_filtered.then_some(Message::ToggleView(active)));
 
         let tab_bar = row![filtered_btn, raw_btn].spacing(4);
@@ -822,5 +800,97 @@ mod tests {
         assert_eq!(state.active_slot, 1);
         assert!(state.slots[0].content_text().contains("slot0 output"));
         assert!(state.slots[1].content_text().contains("slot1 output"));
+    }
+
+    // ── ctrl_split_point tests ──────────────────────────────────────────
+
+    #[test]
+    fn ctrl_split_pure_text_no_split() {
+        assert_eq!(ctrl_split_point(b"hello world"), 11);
+    }
+
+    #[test]
+    fn ctrl_split_pure_control_chars() {
+        // All control chars → split == 0 (caller sends as-is)
+        assert_eq!(ctrl_split_point(b"\r\n"), 0);
+        assert_eq!(ctrl_split_point(b"\x03"), 0); // Ctrl-C
+    }
+
+    #[test]
+    fn ctrl_split_text_with_trailing_cr() {
+        // "hello\r" → split at 5, text="hello", tail="\r"
+        assert_eq!(ctrl_split_point(b"hello\r"), 5);
+    }
+
+    #[test]
+    fn ctrl_split_text_with_trailing_cr_lf() {
+        assert_eq!(ctrl_split_point(b"hello\r\n"), 5);
+    }
+
+    #[test]
+    fn ctrl_split_tab_not_treated_as_control() {
+        // Tab (0x09) is excluded from the control char set.
+        assert_eq!(ctrl_split_point(b"hello\t"), 6);
+        assert_eq!(ctrl_split_point(b"\t"), 1);
+    }
+
+    #[test]
+    fn ctrl_split_tab_before_cr() {
+        // "hello\t\r" → tab stops the reverse scan, so only \r is trailing.
+        // Split at 6: send "hello\t", defer "\r".
+        assert_eq!(ctrl_split_point(b"hello\t\r"), 6);
+    }
+
+    #[test]
+    fn ctrl_split_empty_input() {
+        assert_eq!(ctrl_split_point(b""), 0);
+    }
+
+    #[test]
+    fn ctrl_split_multiple_trailing_control() {
+        // Ctrl-C followed by CR
+        assert_eq!(ctrl_split_point(b"text\x03\r"), 4);
+    }
+
+    // ── Negative / edge-case tests ──────────────────────────────────────
+
+    #[test]
+    fn out_of_bounds_slot_is_noop() {
+        let mut state = State::new(vec!["echo".into()]);
+        // All slot-targeted messages with an out-of-bounds index should be no-ops.
+        let _ = state.update(Message::Launch(99));
+        let _ = state.update(Message::Kill(99));
+        let _ = state.update(Message::OutputChunk { slot: 99, data: vec![1] });
+        let _ = state.update(Message::InputChanged(99, "x".into()));
+        let _ = state.update(Message::SendInput(99, "x".into()));
+        // If we got here without panicking, bounds check works.
+        assert_eq!(state.slots[0].status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn double_launch_is_noop() {
+        let mut state = State::new(vec!["echo".into()]);
+        let _ = state.update(Message::Launch(0));
+        assert_eq!(state.slots[0].status, AgentStatus::Pending);
+        // Second launch while pending should be ignored.
+        let _ = state.update(Message::Launch(0));
+        assert_eq!(state.slots[0].status, AgentStatus::Pending);
+    }
+
+    #[test]
+    fn session_spawned_without_mailbox_returns_to_idle() {
+        let mut state = State::new(vec!["echo".into()]);
+        state.slots[0].status = AgentStatus::Pending;
+        // SessionSpawned with empty mailbox should fall back to idle.
+        let _ = state.update(Message::SessionSpawned(0));
+        assert_eq!(state.slots[0].status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn send_input_without_session_is_noop() {
+        let mut state = State::new(vec!["echo".into()]);
+        // No session → send_input should not panic.
+        let _ = state.update(Message::SendInput(0, "hello\r".into()));
+        assert_eq!(state.slots[0].status, AgentStatus::Idle);
     }
 }
