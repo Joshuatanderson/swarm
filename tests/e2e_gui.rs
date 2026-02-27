@@ -347,6 +347,127 @@ fn dual_instance_independent_output() {
     wait_for_status(&mut writer, &mut reader, 1, "idle");
 }
 
+fn get_slot_count(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+) -> usize {
+    let resp = query(writer, reader, r#"{"cmd":"slot_count"}"#);
+    let trimmed = resp.trim();
+    // Parse {"slot_count":N}
+    trimmed
+        .trim_start_matches(r#"{"slot_count":"#)
+        .trim_end_matches('}')
+        .parse()
+        .unwrap_or(0)
+}
+
+fn get_tier(
+    writer: &mut UnixStream,
+    reader: &mut BufReader<UnixStream>,
+    slot: usize,
+) -> String {
+    let cmd = format!(r#"{{"cmd":"tier","slot":{slot}}}"#);
+    let resp = query(writer, reader, &cmd);
+    resp.trim()
+        .trim_start_matches(r#"{"tier":""#)
+        .trim_end_matches(r#""}"#)
+        .to_string()
+}
+
+#[test]
+fn train_haiku_sheep() {
+    let socket_path = unique_socket_path("train");
+    let _proc = GuiProcess::spawn(&["sh", "-c", "echo ready; exec cat"], &socket_path);
+
+    let stream = connect_uds(&socket_path);
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+
+    // Initial slot count should be 2.
+    let initial_count = get_slot_count(&mut writer, &mut reader);
+    assert_eq!(initial_count, 2, "expected 2 initial slots, got {initial_count}");
+
+    // Train a haiku sheep.
+    fire(&mut writer, r#"{"cmd":"train","data":"haiku"}"#);
+
+    // Wait for the new slot to appear.
+    for _ in 0..200 {
+        let count = get_slot_count(&mut writer, &mut reader);
+        if count > initial_count {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let new_count = get_slot_count(&mut writer, &mut reader);
+    assert_eq!(new_count, initial_count + 1, "expected slot count to increase by 1");
+
+    // Verify the new slot's tier is haiku.
+    let tier = get_tier(&mut writer, &mut reader, new_count - 1);
+    assert_eq!(tier, "haiku", "expected haiku tier, got {tier}");
+
+    // Verify the new slot starts running (pending then ready).
+    wait_for_status(&mut writer, &mut reader, new_count - 1, "ready");
+
+    // Clean up.
+    for i in 0..new_count {
+        fire(
+            &mut writer,
+            &format!(r#"{{"cmd":"kill","slot":{i}}}"#),
+        );
+        wait_for_status(&mut writer, &mut reader, i, "idle");
+    }
+}
+
+#[test]
+fn remove_slot() {
+    let socket_path = unique_socket_path("remove");
+    let _proc = GuiProcess::spawn(&["sh", "-c", "echo ready; exec cat"], &socket_path);
+
+    let stream = connect_uds(&socket_path);
+    let mut writer = stream.try_clone().unwrap();
+    let mut reader = BufReader::new(stream);
+
+    let initial_count = get_slot_count(&mut writer, &mut reader);
+
+    // Train a new slot.
+    fire(&mut writer, r#"{"cmd":"train","data":"opus"}"#);
+
+    // Wait for it to appear.
+    for _ in 0..200 {
+        if get_slot_count(&mut writer, &mut reader) > initial_count {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let after_train = get_slot_count(&mut writer, &mut reader);
+    assert_eq!(after_train, initial_count + 1);
+
+    // Wait for the new slot to be ready, then kill it.
+    let new_idx = after_train - 1;
+    wait_for_status(&mut writer, &mut reader, new_idx, "ready");
+    fire(
+        &mut writer,
+        &format!(r#"{{"cmd":"kill","slot":{new_idx}}}"#),
+    );
+    wait_for_status(&mut writer, &mut reader, new_idx, "idle");
+
+    // Remove the idle slot.
+    fire(
+        &mut writer,
+        &format!(r#"{{"cmd":"remove","slot":{new_idx}}}"#),
+    );
+
+    // Wait for slot count to decrease.
+    for _ in 0..200 {
+        if get_slot_count(&mut writer, &mut reader) < after_train {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let after_remove = get_slot_count(&mut writer, &mut reader);
+    assert_eq!(after_remove, initial_count, "slot count should return to initial after remove");
+}
+
 fn hex_decode(hex: &str) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(hex.len() / 2);
     let mut chars = hex.chars();

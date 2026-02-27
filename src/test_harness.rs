@@ -9,8 +9,9 @@
 //!   {"cmd":"output"}               or  {"cmd":"output","slot":1}
 //!   {"cmd":"content"}              or  {"cmd":"content","slot":1}
 //!   {"cmd":"send_input","data":"x"} or  {"cmd":"send_input","data":"x","slot":1}
+//!   {"cmd":"toggle_death_cries"}
 
-use crate::ui::{AgentStatus, Message, NUM_SLOTS};
+use crate::ui::{AgentStatus, Message, ModelTier};
 use iced::Task;
 use serde::Deserialize;
 use std::io::{BufRead, Write};
@@ -21,6 +22,7 @@ pub struct SlotState {
     pub status: AgentStatus,
     pub output_log: Vec<u8>,
     pub content_text: String,
+    pub tier: ModelTier,
 }
 
 pub struct TestState {
@@ -30,11 +32,12 @@ pub struct TestState {
 
 impl TestState {
     pub fn new() -> Self {
-        let slots = (0..NUM_SLOTS)
+        let slots = (0..crate::ui::INITIAL_SLOTS)
             .map(|_| SlotState {
                 status: AgentStatus::Idle,
                 output_log: Vec::new(),
                 content_text: String::new(),
+                tier: ModelTier::Sonnet,
             })
             .collect();
         Self {
@@ -101,16 +104,24 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
                             }
                         };
 
-                        if parsed.slot >= NUM_SLOTS {
-                            reply(
-                                &mut writer,
-                                &error_reply(&format!(
-                                    "slot {} out of range (max {})",
-                                    parsed.slot,
-                                    NUM_SLOTS - 1
-                                )),
-                            );
-                            continue;
+                        // Commands that don't require a valid slot index.
+                        let slot_free_cmd = matches!(
+                            parsed.cmd.as_str(),
+                            "quit" | "slot_count" | "train" | "toggle_death_cries"
+                        );
+                        if !slot_free_cmd {
+                            let slot_count = shared.lock().unwrap().slots.len();
+                            if parsed.slot >= slot_count {
+                                reply(
+                                    &mut writer,
+                                    &error_reply(&format!(
+                                        "slot {} out of range (max {})",
+                                        parsed.slot,
+                                        slot_count.saturating_sub(1)
+                                    )),
+                                );
+                                continue;
+                            }
                         }
 
                         match parsed.cmd.as_str() {
@@ -159,6 +170,56 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
                                     hex_encode(&state.slots[parsed.slot].output_log)
                                 };
                                 reply(&mut writer, &format!("{{\"output\":\"{hex}\"}}\n"));
+                            }
+                            "toggle_death_cries" => {
+                                let _ = futures::executor::block_on(
+                                    sender.send(Message::ToggleDeathCries),
+                                );
+                            }
+                            "train" => {
+                                let tier = match parsed.data.as_deref() {
+                                    Some("haiku") => ModelTier::Haiku,
+                                    Some("sonnet") | None => ModelTier::Sonnet,
+                                    Some("opus") => ModelTier::Opus,
+                                    Some(other) => {
+                                        reply(
+                                            &mut writer,
+                                            &error_reply(&format!(
+                                                "unknown tier: {other}"
+                                            )),
+                                        );
+                                        continue;
+                                    }
+                                };
+                                let _ = futures::executor::block_on(
+                                    sender.send(Message::TrainUnit(tier)),
+                                );
+                            }
+                            "slot_count" => {
+                                let count = shared.lock().unwrap().slots.len();
+                                reply(
+                                    &mut writer,
+                                    &format!("{{\"slot_count\":{count}}}\n"),
+                                );
+                            }
+                            "tier" => {
+                                let tier_str = {
+                                    let state = shared.lock().unwrap();
+                                    match state.slots[parsed.slot].tier {
+                                        ModelTier::Haiku => "haiku",
+                                        ModelTier::Sonnet => "sonnet",
+                                        ModelTier::Opus => "opus",
+                                    }
+                                };
+                                reply(
+                                    &mut writer,
+                                    &format!("{{\"tier\":\"{tier_str}\"}}\n"),
+                                );
+                            }
+                            "remove" => {
+                                let _ = futures::executor::block_on(
+                                    sender.send(Message::RemoveSlot(parsed.slot)),
+                                );
                             }
                             other => {
                                 reply(&mut writer, &error_reply(&format!("unknown command: {other}")));

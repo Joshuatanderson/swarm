@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 // ── Layout & style constants ─────────────────────────────────────────────────
 
-pub const NUM_SLOTS: usize = 2;
+pub const INITIAL_SLOTS: usize = 2;
 const VT_COLS: u16 = 120;
 const VT_ROWS: u16 = 24;
 const VT_SCROLLBACK: usize = 1000;
@@ -29,10 +29,14 @@ const MAP_PANEL_PORTION: u16 = 2;  // FillPortion(2) of 5 => ~40%
 const CHAT_PANEL_PORTION: u16 = 3; // FillPortion(3) of 5 => ~60%
 
 // Unit isometric sprite layout.
-const UNIT_SPRITE_SIZE: f32 = 55.0;          // ~1/3 of original, +30%
+const UNIT_SPRITE_SIZE_SONNET: f32 = 55.0;   // Sonnet (villager) — medium
+const UNIT_SPRITE_SIZE_HAIKU: f32 = 40.0;    // Haiku (sheep) — small
+const UNIT_SPRITE_SIZE_OPUS: f32 = 75.0;     // Opus (war elephant) — large
 const UNIT_SPRITE_SPACING: f32 = 10.0;       // tighter spacing for smaller units
 const BUILDING_SPRITE_SIZE: f32 = 154.0;     // ~1.2× original unit size
 const BUILDING_UNIT_GAP: f32 = 4.0;          // gap between building and unit row
+const MAX_UNITS_PER_ROW: usize = 6;
+const PRODUCTION_ICON_SIZE: f32 = 48.0;
 const UNIT_SELECTED_BORDER: f32 = 3.0;
 const UNIT_UNSELECTED_BORDER: f32 = 1.0;
 const KILL_ICON_SIZE: f32 = 24.0;
@@ -100,6 +104,9 @@ pub enum Message {
     PtyPasteResult(Option<String>),
     SendInput(usize, String),
     SelectSlot(usize),
+    SelectTownCentre,
+    TrainUnit(ModelTier),
+    RemoveSlot(usize),
     ClosePanel,
     ToggleView(usize),
     SwitchSlot(i32),
@@ -125,12 +132,61 @@ pub enum OutputView {
     Raw,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum ModelTier {
+    Haiku,
+    #[default]
+    Sonnet,
+    Opus,
+}
+
+impl ModelTier {
+    pub fn model_flag(self) -> &'static str {
+        match self {
+            Self::Haiku => "claude-haiku-4-5-20251001",
+            Self::Sonnet => "claude-sonnet-4-6",
+            Self::Opus => "claude-opus-4-6",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Haiku => "Haiku",
+            Self::Sonnet => "Sonnet",
+            Self::Opus => "Opus",
+        }
+    }
+
+    pub fn unit_name(self) -> &'static str {
+        match self {
+            Self::Haiku => "Sheep",
+            Self::Sonnet => "Villager",
+            Self::Opus => "Elephant",
+        }
+    }
+
+    pub fn sprite_size(self) -> f32 {
+        match self {
+            Self::Haiku => UNIT_SPRITE_SIZE_HAIKU,
+            Self::Sonnet => UNIT_SPRITE_SIZE_SONNET,
+            Self::Opus => UNIT_SPRITE_SIZE_OPUS,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum PanelContent {
+    Agent(usize),
+    TownCentre,
+}
+
 // ── AgentSlot ────────────────────────────────────────────────────────────────
 
 pub struct AgentSlot {
     id: usize,
     cmd: Vec<String>,
     status: AgentStatus,
+    model_tier: ModelTier,
     gender: crate::audio::Gender,
     session: Option<crate::session::SessionHandle>,
     session_mailbox: Arc<Mutex<Option<(crate::session::SessionHandle, Vec<u8>)>>>,
@@ -147,7 +203,7 @@ pub struct AgentSlot {
 }
 
 impl AgentSlot {
-    fn new(id: usize, cmd: Vec<String>) -> Self {
+    fn new(id: usize, cmd: Vec<String>, model_tier: ModelTier) -> Self {
         let gender = if rand::rng().random_bool(0.5) {
             crate::audio::Gender::Male
         } else {
@@ -157,6 +213,7 @@ impl AgentSlot {
             id,
             cmd,
             status: AgentStatus::Idle,
+            model_tier,
             gender,
             session: None,
             session_mailbox: Arc::new(Mutex::new(None)),
@@ -346,7 +403,8 @@ impl AgentSlot {
         )
         .ok();
         self.status = AgentStatus::Pending;
-        let cmd = self.cmd.clone();
+        let mut cmd = self.cmd.clone();
+        cmd.extend(["--model".into(), self.model_tier.model_flag().into()]);
         let mailbox = self.session_mailbox.clone();
         let slot = self.id;
         Task::perform(
@@ -661,8 +719,9 @@ fn toggle_style(
 
 pub struct State {
     slots: Vec<AgentSlot>,
-    active_slot: usize,
-    panel_open: bool,
+    panel: Option<PanelContent>,
+    base_cmd: Vec<String>,
+    next_slot_id: usize,
     test_state: Arc<Mutex<crate::test_harness::TestState>>,
     terrain_handle: image::Handle,
     villager_portrait_handle: image::Handle,
@@ -670,6 +729,10 @@ pub struct State {
     villager_male_iso_handle: image::Handle,
     shadow_female_handle: image::Handle,
     shadow_male_handle: image::Handle,
+    sheep_iso_handle: image::Handle,
+    sheep_shadow_handle: image::Handle,
+    elephant_iso_handle: image::Handle,
+    elephant_shadow_handle: image::Handle,
     civic_centre_handle: image::Handle,
     civic_centre_shadow_handle: image::Handle,
     kill_handle: image::Handle,
@@ -686,13 +749,14 @@ pub struct State {
 
 impl State {
     pub fn new(cmd: Vec<String>) -> Self {
-        let slots = (0..NUM_SLOTS)
-            .map(|i| AgentSlot::new(i, cmd.clone()))
+        let slots = (0..INITIAL_SLOTS)
+            .map(|i| AgentSlot::new(i, cmd.clone(), ModelTier::Sonnet))
             .collect();
         Self {
             slots,
-            active_slot: 0,
-            panel_open: false,
+            panel: None,
+            base_cmd: cmd,
+            next_slot_id: INITIAL_SLOTS,
             test_state: Arc::new(Mutex::new(crate::test_harness::TestState::new())),
             terrain_handle: crate::terrain::generate(),
             villager_portrait_handle: image::Handle::from_bytes(
@@ -709,6 +773,18 @@ impl State {
             ),
             shadow_male_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_villager_male_shadow.png").as_slice(),
+            ),
+            sheep_iso_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/unit_sheep_iso.png").as_slice(),
+            ),
+            sheep_shadow_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/unit_sheep_shadow.png").as_slice(),
+            ),
+            elephant_iso_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/unit_elephant_iso.png").as_slice(),
+            ),
+            elephant_shadow_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/unit_elephant_shadow.png").as_slice(),
             ),
             civic_centre_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/building_civic_centre.png").as_slice(),
@@ -743,16 +819,48 @@ impl State {
         }
     }
 
+    /// Return (iso_handle, shadow_handle) for the given slot based on its tier and gender.
+    fn sprite_handles_for(&self, slot: &AgentSlot) -> (&image::Handle, &image::Handle) {
+        match slot.model_tier {
+            ModelTier::Haiku => (&self.sheep_iso_handle, &self.sheep_shadow_handle),
+            ModelTier::Sonnet => match slot.gender {
+                crate::audio::Gender::Male => {
+                    (&self.villager_male_iso_handle, &self.shadow_male_handle)
+                }
+                crate::audio::Gender::Female => {
+                    (&self.villager_iso_handle, &self.shadow_female_handle)
+                }
+            },
+            ModelTier::Opus => (&self.elephant_iso_handle, &self.elephant_shadow_handle),
+        }
+    }
+
+    /// Helper to get the active agent slot index from the panel state.
+    fn active_agent_slot(&self) -> Option<usize> {
+        match &self.panel {
+            Some(PanelContent::Agent(idx)) => Some(*idx),
+            _ => None,
+        }
+    }
+
     fn sync_test_state(&self) {
         let mut ts = self.test_state.lock().unwrap();
+        // Grow or shrink test state to match dynamic slot count.
+        ts.slots.resize_with(self.slots.len(), || crate::test_harness::SlotState {
+            status: AgentStatus::Idle,
+            output_log: Vec::new(),
+            content_text: String::new(),
+            tier: ModelTier::Sonnet,
+        });
         for (i, slot) in self.slots.iter().enumerate() {
             ts.slots[i].status = slot.status.clone();
             if ts.slots[i].output_log.len() != slot.output_log.len() {
                 ts.slots[i].output_log = slot.output_log.clone();
             }
             ts.slots[i].content_text = slot.content_text().to_owned();
+            ts.slots[i].tier = slot.model_tier;
         }
-        ts.active_slot = self.active_slot;
+        ts.active_slot = self.active_agent_slot().unwrap_or(0);
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -763,10 +871,13 @@ impl State {
             | Message::LaunchFailed(s)
             | Message::Kill(s)
             | Message::OutputDone(s)
-            | Message::ToggleView(s) => Some(*s),
+            | Message::ToggleView(s)
+            | Message::RemoveSlot(s) => Some(*s),
             Message::OutputChunk { slot, .. } => Some(*slot),
             Message::SendInput(s, _) => Some(*s),
-            Message::SelectSlot(_) | Message::ClosePanel | Message::SwitchSlot(_)
+            Message::SelectSlot(_) | Message::SelectTownCentre
+            | Message::TrainUnit(_) | Message::ClosePanel
+            | Message::SwitchSlot(_)
             | Message::SelectAnySlot | Message::PtyKeystroke(_)
             | Message::PtyPaste | Message::PtyPasteResult(_)
             | Message::KeyboardIgnored | Message::ToggleMute
@@ -797,7 +908,10 @@ impl State {
             Message::Kill(slot) => {
                 let gender = self.slots[slot].gender;
                 self.slots[slot].kill();
-                self.panel_open = false;
+                // Close panel only if we're viewing this specific agent.
+                if self.panel == Some(PanelContent::Agent(slot)) {
+                    self.panel = None;
+                }
                 if !self.muted && self.death_cries_enabled {
                     self.audio.play_gendered(crate::audio::SoundCategory::Death, gender);
                 }
@@ -814,8 +928,10 @@ impl State {
             }
             Message::PtyPaste => clipboard::read().map(Message::PtyPasteResult),
             Message::PtyPasteResult(result) => {
-                let slot = self.active_slot;
-                if !self.panel_open || self.slots[slot].session.is_none() {
+                let Some(slot) = self.active_agent_slot() else {
+                    return Task::none();
+                };
+                if self.slots[slot].session.is_none() {
                     return Task::none();
                 }
                 let bracketed =
@@ -862,12 +978,11 @@ impl State {
                 Task::none()
             }
             Message::SelectSlot(idx) => {
-                if idx < NUM_SLOTS {
-                    if self.panel_open && self.active_slot == idx {
-                        self.panel_open = false;
+                if idx < self.slots.len() {
+                    if self.panel == Some(PanelContent::Agent(idx)) {
+                        self.panel = None;
                     } else {
-                        self.active_slot = idx;
-                        self.panel_open = true;
+                        self.panel = Some(PanelContent::Agent(idx));
                     }
                     // Auto-launch idle agents on selection.
                     if self.slots[idx].status == AgentStatus::Idle {
@@ -879,29 +994,71 @@ impl State {
                     Task::none()
                 }
             }
-            Message::ClosePanel => {
-                if !self.panel_open {
+            Message::SelectTownCentre => {
+                if self.panel == Some(PanelContent::TownCentre) {
+                    self.panel = None;
+                } else {
+                    self.panel = Some(PanelContent::TownCentre);
+                }
+                Task::none()
+            }
+            Message::TrainUnit(tier) => {
+                let id = self.next_slot_id;
+                self.next_slot_id += 1;
+                let mut slot = AgentSlot::new(id, self.base_cmd.clone(), tier);
+                let task = slot.launch();
+                self.slots.push(slot);
+                self.panel = Some(PanelContent::Agent(self.slots.len() - 1));
+                task
+            }
+            Message::RemoveSlot(idx) => {
+                if self.slots[idx].status != AgentStatus::Idle {
                     return Task::none();
                 }
-                self.panel_open = false;
+                self.slots.remove(idx);
+                // Adjust panel index if needed.
+                match &self.panel {
+                    Some(PanelContent::Agent(i)) if *i == idx => {
+                        self.panel = None;
+                    }
+                    Some(PanelContent::Agent(i)) if *i > idx => {
+                        self.panel = Some(PanelContent::Agent(i - 1));
+                    }
+                    _ => {}
+                }
+                Task::none()
+            }
+            Message::ClosePanel => {
+                if self.panel.is_none() {
+                    return Task::none();
+                }
+                self.panel = None;
                 Task::none()
             }
             Message::PtyKeystroke(seq) => {
-                let slot = self.active_slot;
-                if self.panel_open && self.slots[slot].session.is_some() {
-                    Task::done(Message::SendInput(slot, seq))
+                if let Some(slot) = self.active_agent_slot() {
+                    if self.slots[slot].session.is_some() {
+                        Task::done(Message::SendInput(slot, seq))
+                    } else {
+                        Task::none()
+                    }
                 } else {
                     Task::none()
                 }
             }
             Message::SwitchSlot(delta) => {
-                let new_idx = (self.active_slot as i32 + delta)
-                    .rem_euclid(NUM_SLOTS as i32) as usize;
+                let len = self.slots.len() as i32;
+                if len == 0 {
+                    return Task::none();
+                }
+                let current = self.active_agent_slot().unwrap_or(0) as i32;
+                let new_idx = (current + delta).rem_euclid(len) as usize;
                 Task::done(Message::SelectSlot(new_idx))
             }
             Message::SelectAnySlot => {
-                if !self.panel_open {
-                    Task::done(Message::SelectSlot(self.active_slot))
+                if self.panel.is_none() {
+                    let idx = self.active_agent_slot().unwrap_or(0);
+                    Task::done(Message::SelectSlot(idx))
                 } else {
                     Task::none()
                 }
@@ -1006,29 +1163,37 @@ impl State {
     }
 
     fn view(&self) -> Element<'_, Message> {
-        let active = self.active_slot;
-
-        let mut content = row![self.view_map_panel(active)]
+        let mut content = row![self.view_map_panel()]
             .spacing(SPACING_NORMAL)
             .width(Length::Fill)
             .height(Length::Fill);
 
-        if self.panel_open {
-            let slot = &self.slots[active];
-            let right_panel = column![
-                self.view_tab_bar(active, slot),
-                self.view_toolbar(active, slot),
-                self.view_output(slot),
-                rule::horizontal(RULE_THICKNESS),
-                self.view_bottom_bar(slot),
-            ]
-            .spacing(SPACING_NORMAL)
-            .width(Length::FillPortion(CHAT_PANEL_PORTION))
-            .height(Length::Fill);
+        match &self.panel {
+            None => {}
+            Some(PanelContent::Agent(idx)) => {
+                let active = *idx;
+                let slot = &self.slots[active];
+                let right_panel = column![
+                    self.view_tab_bar(active, slot),
+                    self.view_toolbar(active, slot),
+                    self.view_output(slot),
+                    rule::horizontal(RULE_THICKNESS),
+                    self.view_bottom_bar(slot),
+                ]
+                .spacing(SPACING_NORMAL)
+                .width(Length::FillPortion(CHAT_PANEL_PORTION))
+                .height(Length::Fill);
 
-            content = content
-                .push(container(rule::vertical(RULE_THICKNESS)).height(Length::Fill))
-                .push(right_panel);
+                content = content
+                    .push(container(rule::vertical(RULE_THICKNESS)).height(Length::Fill))
+                    .push(right_panel);
+            }
+            Some(PanelContent::TownCentre) => {
+                let right_panel = self.view_production_panel();
+                content = content
+                    .push(container(rule::vertical(RULE_THICKNESS)).height(Length::Fill))
+                    .push(right_panel);
+            }
         }
 
         column![
@@ -1044,23 +1209,19 @@ impl State {
     }
 
     fn view_top_bar(&self) -> Element<'_, Message> {
-        // RTS-style resource/unit bar along the top.
-        // DEV NOTE: NUM_SLOTS is currently a compile-time constant (2).
-        // This will become dynamic when we add the ability to spawn/remove
-        // agents at runtime.  The top bar count should then reflect the
-        // live Vec<AgentSlot> length.
         let idle_count = self
             .slots
             .iter()
             .filter(|s| s.status == AgentStatus::Idle)
             .count();
+        let total = self.slots.len();
 
         let villager_icon = image(&self.villager_portrait_handle)
             .content_fit(ContentFit::Contain)
             .width(TOPBAR_ICON_SIZE)
             .height(TOPBAR_ICON_SIZE);
 
-        let count_label = text(format!("{}/{}", idle_count, NUM_SLOTS)).size(FONT_TOPBAR);
+        let count_label = text(format!("{idle_count}/{total}")).size(FONT_TOPBAR);
 
         let unit_group = row![villager_icon, count_label]
             .spacing(SPACING_TIGHT)
@@ -1109,8 +1270,11 @@ impl State {
         .into()
     }
 
-    fn view_map_panel(&self, active: usize) -> Element<'_, Message> {
-        // ── Civic centre (building) ─────────────────────────────────────
+    fn view_map_panel(&self) -> Element<'_, Message> {
+        let active_agent = self.active_agent_slot();
+        let tc_active = self.panel == Some(PanelContent::TownCentre);
+
+        // ── Civic centre (building) — clickable ─────────────────────────
         let building_shadow = image(&self.civic_centre_shadow_handle)
             .content_fit(ContentFit::Contain)
             .width(BUILDING_SPRITE_SIZE)
@@ -1119,43 +1283,69 @@ impl State {
             .content_fit(ContentFit::Contain)
             .width(BUILDING_SPRITE_SIZE)
             .height(BUILDING_SPRITE_SIZE);
-        let building = stack![building_shadow, building_sprite]
+        let building_stack = stack![building_shadow, building_sprite]
             .width(BUILDING_SPRITE_SIZE)
             .height(BUILDING_SPRITE_SIZE);
 
-        // ── Unit sprites (clustered below building) ─────────────────────
-        let mut units = row![].spacing(UNIT_SPRITE_SPACING);
-        for s in &self.slots {
-            let is_active = self.panel_open && s.id == active;
+        let tc_border_width = if tc_active {
+            UNIT_SELECTED_BORDER
+        } else {
+            UNIT_UNSELECTED_BORDER
+        };
+        let building = button(building_stack)
+            .style(move |theme: &iced::Theme, status| {
+                let palette = theme.extended_palette();
+                let border_color = if tc_active {
+                    palette.primary.base.color
+                } else {
+                    iced::Color::TRANSPARENT
+                };
+                let mut style = iced::widget::button::Style {
+                    background: None,
+                    border: iced::Border {
+                        color: border_color,
+                        width: tc_border_width,
+                        radius: BORDER_RADIUS.into(),
+                    },
+                    ..Default::default()
+                };
+                if matches!(status, iced::widget::button::Status::Hovered) {
+                    style.background = Some(iced::Background::Color(
+                        palette.primary.base.color.scale_alpha(HOVER_ALPHA),
+                    ));
+                }
+                style
+            })
+            .on_press(Message::SelectTownCentre);
+
+        // ── Unit sprites (clustered below building, row-wrapped) ────────
+        let mut unit_rows: Vec<Element<'_, Message>> = Vec::new();
+        let mut current_row = row![].spacing(UNIT_SPRITE_SPACING);
+        let mut row_count = 0;
+
+        for (vec_idx, s) in self.slots.iter().enumerate() {
+            let is_active = active_agent == Some(vec_idx);
             let border_width = if is_active {
                 UNIT_SELECTED_BORDER
             } else {
                 UNIT_UNSELECTED_BORDER
             };
-            // Directional shadow (per-gender, pixel-aligned with sprite).
-            let shadow_handle = match s.gender {
-                crate::audio::Gender::Male => &self.shadow_male_handle,
-                crate::audio::Gender::Female => &self.shadow_female_handle,
-            };
+            let sprite_size = s.model_tier.sprite_size();
+
+            let (iso_handle, shadow_handle) = self.sprite_handles_for(s);
+
             let shadow = image(shadow_handle)
                 .content_fit(ContentFit::Contain)
-                .width(UNIT_SPRITE_SIZE)
-                .height(UNIT_SPRITE_SIZE);
-
-            // Isometric unit sprite (gender-appropriate).
-            let iso_handle = match s.gender {
-                crate::audio::Gender::Male => &self.villager_male_iso_handle,
-                crate::audio::Gender::Female => &self.villager_iso_handle,
-            };
+                .width(sprite_size)
+                .height(sprite_size);
             let sprite = image(iso_handle)
                 .content_fit(ContentFit::Contain)
-                .width(UNIT_SPRITE_SIZE)
-                .height(UNIT_SPRITE_SIZE);
+                .width(sprite_size)
+                .height(sprite_size);
 
-            // Stack sprite over shadow — same dimensions, pixel-aligned.
             let unit_stack = stack![shadow, sprite]
-                .width(UNIT_SPRITE_SIZE)
-                .height(UNIT_SPRITE_SIZE);
+                .width(sprite_size)
+                .height(sprite_size);
 
             let unit_btn = button(unit_stack)
                 .style(move |theme: &iced::Theme, status| {
@@ -1181,13 +1371,37 @@ impl State {
                     }
                     style
                 })
-                .on_press(Message::SelectSlot(s.id));
+                .on_press(Message::SelectSlot(vec_idx));
 
-            units = units.push(unit_btn);
+            current_row = current_row.push(unit_btn);
+            row_count += 1;
+
+            if row_count >= MAX_UNITS_PER_ROW {
+                unit_rows.push(
+                    current_row
+                        .align_y(iced::Alignment::End)
+                        .into(),
+                );
+                current_row = row![].spacing(UNIT_SPRITE_SPACING);
+                row_count = 0;
+            }
+        }
+        if row_count > 0 {
+            unit_rows.push(
+                current_row
+                    .align_y(iced::Alignment::End)
+                    .into(),
+            );
+        }
+
+        let mut units_col = column![].spacing(UNIT_SPRITE_SPACING)
+            .align_x(iced::Alignment::Center);
+        for r in unit_rows {
+            units_col = units_col.push(r);
         }
 
         // Building centered, units clustered below.
-        let settlement = column![building, units]
+        let settlement = column![building, units_col]
             .spacing(BUILDING_UNIT_GAP)
             .align_x(iced::Alignment::Center);
 
@@ -1207,7 +1421,7 @@ impl State {
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let map_width = if self.panel_open {
+        let map_width = if self.panel.is_some() {
             Length::FillPortion(MAP_PANEL_PORTION)
         } else {
             Length::Fill
@@ -1219,6 +1433,57 @@ impl State {
                 .height(Length::Fill),
         )
         .on_press(Message::ClosePanel)
+        .into()
+    }
+
+    fn view_production_panel(&self) -> Element<'_, Message> {
+        let title = text("Town Centre").size(FONT_TITLE);
+
+        let tiers = [ModelTier::Haiku, ModelTier::Sonnet, ModelTier::Opus];
+        let mut rows_col = column![].spacing(SPACING_WIDE);
+
+        for &tier in &tiers {
+            let (iso_handle, _shadow_handle) = match tier {
+                ModelTier::Haiku => (&self.sheep_iso_handle, &self.sheep_shadow_handle),
+                ModelTier::Sonnet => (&self.villager_iso_handle, &self.shadow_female_handle),
+                ModelTier::Opus => (&self.elephant_iso_handle, &self.elephant_shadow_handle),
+            };
+
+            let icon = image(iso_handle)
+                .content_fit(ContentFit::Contain)
+                .width(PRODUCTION_ICON_SIZE)
+                .height(PRODUCTION_ICON_SIZE);
+
+            let labels = column![
+                text(tier.unit_name()).size(FONT_BODY),
+                text(tier.label()).size(FONT_TINY),
+            ]
+            .spacing(SPACING_TIGHT);
+
+            let train_btn = button(text("Train").size(FONT_SMALL))
+                .style(|theme, status| outlined_style(theme, status))
+                .on_press(Message::TrainUnit(tier));
+
+            let tier_row = row![
+                icon,
+                labels,
+                iced::widget::Space::new().width(Length::Fill),
+                train_btn,
+            ]
+            .spacing(SPACING_NORMAL)
+            .align_y(iced::Alignment::Center);
+
+            rows_col = rows_col.push(tier_row);
+        }
+
+        column![
+            title,
+            rule::horizontal(RULE_THICKNESS),
+            rows_col,
+        ]
+        .spacing(SPACING_NORMAL)
+        .width(Length::FillPortion(CHAT_PANEL_PORTION))
+        .height(Length::Fill)
         .into()
     }
 
@@ -1667,7 +1932,7 @@ mod tests {
         });
 
         let _ = state.update(Message::SelectSlot(1));
-        assert_eq!(state.active_slot, 1);
+        assert_eq!(state.panel, Some(PanelContent::Agent(1)));
         assert!(state.slots[0].content_text().contains("slot0 output"));
         assert!(state.slots[1].content_text().contains("slot1 output"));
     }
@@ -1801,30 +2066,30 @@ mod tests {
     #[test]
     fn switch_slot_wraps_backward_from_zero() {
         let mut state = State::new(vec!["echo".into()]);
+        let last = state.slots.len() - 1;
         // Mark both slots Ready to prevent auto-launch side effects.
         state.slots[0].status = AgentStatus::Ready(1);
-        state.slots[1].status = AgentStatus::Ready(2);
-        // Start at slot 0. SwitchSlot(-1) computes new_idx = NUM_SLOTS - 1 via
+        state.slots[last].status = AgentStatus::Ready(2);
+        // Start at slot 0. SwitchSlot(-1) computes new_idx = last via
         // rem_euclid and returns Task::done(SelectSlot(new_idx)) without mutating
         // state. Drive the resulting SelectSlot manually, as Iced's executor would.
         let _ = state.update(Message::SwitchSlot(-1));
-        let _ = state.update(Message::SelectSlot(NUM_SLOTS - 1));
-        assert_eq!(state.active_slot, NUM_SLOTS - 1);
-        assert!(state.panel_open, "panel should open after wrap-around selection");
+        let _ = state.update(Message::SelectSlot(last));
+        assert_eq!(state.panel, Some(PanelContent::Agent(last)));
     }
 
     #[test]
     fn switch_slot_wraps_forward_from_last() {
         let mut state = State::new(vec!["echo".into()]);
+        let last = state.slots.len() - 1;
         // Mark both slots Ready to prevent auto-launch side effects.
         state.slots[0].status = AgentStatus::Ready(1);
-        state.slots[1].status = AgentStatus::Ready(2);
-        // Place active_slot at the last slot; SwitchSlot(1) wraps to 0.
-        state.active_slot = NUM_SLOTS - 1;
+        state.slots[last].status = AgentStatus::Ready(2);
+        // Place panel at the last slot; SwitchSlot(1) wraps to 0.
+        state.panel = Some(PanelContent::Agent(last));
         let _ = state.update(Message::SwitchSlot(1));
         let _ = state.update(Message::SelectSlot(0));
-        assert_eq!(state.active_slot, 0);
-        assert!(state.panel_open, "panel should open after forward wrap-around");
+        assert_eq!(state.panel, Some(PanelContent::Agent(0)));
     }
 
     #[test]
@@ -1833,20 +2098,19 @@ mod tests {
         // Mark slot 0 Ready to avoid auto-launch.
         state.slots[0].status = AgentStatus::Ready(1);
         // Open the panel on slot 0.
-        state.panel_open = true;
-        state.active_slot = 0;
+        state.panel = Some(PanelContent::Agent(0));
         // SelectSlot on the already-active open slot should close the panel.
         let _ = state.update(Message::SelectSlot(0));
-        assert!(!state.panel_open, "panel should be closed after toggle-select on active slot");
+        assert_eq!(state.panel, None, "panel should be closed after toggle-select on active slot");
     }
 
     #[test]
     fn close_panel_is_idempotent() {
         let mut state = State::new(vec!["echo".into()]);
-        // panel_open is false at construction — ClosePanel should be a safe no-op.
-        assert!(!state.panel_open);
+        // panel is None at construction — ClosePanel should be a safe no-op.
+        assert_eq!(state.panel, None);
         let _ = state.update(Message::ClosePanel);
-        assert!(!state.panel_open, "ClosePanel on already-closed panel should leave state unchanged");
+        assert_eq!(state.panel, None, "ClosePanel on already-closed panel should leave state unchanged");
     }
 
     #[test]
@@ -1854,14 +2118,13 @@ mod tests {
         let mut state = State::new(vec!["echo".into()]);
         // Mark slot 0 Ready to avoid auto-launch.
         state.slots[0].status = AgentStatus::Ready(1);
-        state.panel_open = false;
-        state.active_slot = 0;
-        // SelectAnySlot returns Task::done(SelectSlot(active_slot)) when the panel
-        // is closed. Drive the resulting SelectSlot manually.
+        state.panel = None;
+        // SelectAnySlot returns Task::done(SelectSlot(0)) when the panel is closed.
+        // Drive the resulting SelectSlot manually.
         let _ = state.update(Message::SelectAnySlot);
         let _ = state.update(Message::SelectSlot(0));
-        assert!(state.panel_open, "panel should be open after SelectAnySlot when previously closed");
-        assert_eq!(state.active_slot, 0, "active_slot should remain unchanged");
+        assert_eq!(state.panel, Some(PanelContent::Agent(0)),
+            "panel should be open after SelectAnySlot when previously closed");
     }
 
     #[test]
@@ -1870,12 +2133,10 @@ mod tests {
         // Mark slot 1 Ready so selecting it does not trigger auto-launch.
         state.slots[1].status = AgentStatus::Ready(2);
         // Open the panel on slot 1.
-        state.panel_open = true;
-        state.active_slot = 1;
+        state.panel = Some(PanelContent::Agent(1));
         // SelectAnySlot when panel is already open should return Task::none().
         let _ = state.update(Message::SelectAnySlot);
-        assert!(state.panel_open, "panel should remain open");
-        assert_eq!(state.active_slot, 1, "active_slot should be unchanged");
+        assert_eq!(state.panel, Some(PanelContent::Agent(1)), "panel should remain open");
     }
 
     // ── key_to_terminal_seq tests ─────────────────────────────────────────
@@ -2099,7 +2360,7 @@ mod tests {
     }
 
     #[test]
-    fn pty_keystroke_requires_panel_open() {
+    fn pty_keystroke_requires_agent_panel() {
         let mut state = State::new(vec!["cat".into()]);
         state.slots[0].status = AgentStatus::Pending;
         let h = crate::session::spawn(vec!["cat".into()]).unwrap();
@@ -2108,9 +2369,101 @@ mod tests {
         assert!(matches!(state.slots[0].status, AgentStatus::Ready(_)));
 
         // Panel closed → keystroke should be silently dropped.
-        state.panel_open = false;
+        state.panel = None;
         let _ = state.update(Message::PtyKeystroke("a".into()));
         // No panic, no side effects — just confirm the session is still alive.
         assert!(state.slots[0].session.is_some());
+    }
+
+    // ── Production panel / dynamic slot tests ─────────────────────────────
+
+    #[test]
+    fn train_unit_creates_new_slot() {
+        let mut state = State::new(vec!["echo".into()]);
+        let initial_len = state.slots.len();
+        let _ = state.update(Message::TrainUnit(ModelTier::Opus));
+        assert_eq!(state.slots.len(), initial_len + 1);
+        assert_eq!(state.slots.last().unwrap().model_tier, ModelTier::Opus);
+    }
+
+    #[test]
+    fn train_unit_auto_launches() {
+        let mut state = State::new(vec!["echo".into()]);
+        let _ = state.update(Message::TrainUnit(ModelTier::Haiku));
+        let new_idx = state.slots.len() - 1;
+        assert_eq!(state.slots[new_idx].status, AgentStatus::Pending);
+        assert_eq!(state.slots[new_idx].model_tier, ModelTier::Haiku);
+    }
+
+    #[test]
+    fn remove_idle_slot() {
+        let mut state = State::new(vec!["echo".into()]);
+        let initial_len = state.slots.len();
+        // Add a slot and keep it idle (manually reset from Pending).
+        let _ = state.update(Message::TrainUnit(ModelTier::Opus));
+        state.slots.last_mut().unwrap().status = AgentStatus::Idle;
+        assert_eq!(state.slots.len(), initial_len + 1);
+
+        let remove_idx = state.slots.len() - 1;
+        let _ = state.update(Message::RemoveSlot(remove_idx));
+        assert_eq!(state.slots.len(), initial_len);
+    }
+
+    #[test]
+    fn remove_active_slot_refuses() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Set slot 0 to Ready — should not be removable.
+        state.slots[0].status = AgentStatus::Ready(1);
+        let initial_len = state.slots.len();
+        let _ = state.update(Message::RemoveSlot(0));
+        assert_eq!(state.slots.len(), initial_len, "non-idle slot should not be removed");
+    }
+
+    #[test]
+    fn select_town_centre_toggles_panel() {
+        let mut state = State::new(vec!["echo".into()]);
+        assert_eq!(state.panel, None);
+
+        let _ = state.update(Message::SelectTownCentre);
+        assert_eq!(state.panel, Some(PanelContent::TownCentre));
+
+        let _ = state.update(Message::SelectTownCentre);
+        assert_eq!(state.panel, None);
+    }
+
+    #[test]
+    fn switch_slot_wraps_dynamic() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Add a third slot.
+        let _ = state.update(Message::TrainUnit(ModelTier::Haiku));
+        state.slots.last_mut().unwrap().status = AgentStatus::Ready(3);
+        // Mark existing slots Ready too.
+        state.slots[0].status = AgentStatus::Ready(1);
+        state.slots[1].status = AgentStatus::Ready(2);
+
+        // Start from slot 2, wrap forward to 0.
+        state.panel = Some(PanelContent::Agent(2));
+        let _ = state.update(Message::SwitchSlot(1));
+        let _ = state.update(Message::SelectSlot(0));
+        assert_eq!(state.panel, Some(PanelContent::Agent(0)));
+    }
+
+    #[test]
+    fn remove_slot_adjusts_panel_index() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Add two more slots.
+        let _ = state.update(Message::TrainUnit(ModelTier::Haiku));
+        state.slots.last_mut().unwrap().status = AgentStatus::Idle;
+        let _ = state.update(Message::TrainUnit(ModelTier::Opus));
+        state.slots.last_mut().unwrap().status = AgentStatus::Ready(3);
+
+        // Panel points to slot 3 (index 3).
+        state.panel = Some(PanelContent::Agent(3));
+
+        // Remove slot 2 (index 2, which is idle).
+        let _ = state.update(Message::RemoveSlot(2));
+
+        // Panel should shift down by 1.
+        assert_eq!(state.panel, Some(PanelContent::Agent(2)));
     }
 }
