@@ -33,6 +33,7 @@ const UNIT_PORTRAIT_MARGIN: f32 = 40.0;
 const UNIT_SELECTED_BORDER: f32 = 3.0;
 const UNIT_UNSELECTED_BORDER: f32 = 1.0;
 const FONT_UNIT_LABEL: f32 = 10.0;
+const KILL_ICON_SIZE: f32 = 24.0;
 const GLOBAL_PADDING: f32 = 16.0;
 const RULE_THICKNESS: f32 = 1.0;
 
@@ -364,6 +365,7 @@ pub struct State {
     test_state: Arc<Mutex<crate::test_harness::TestState>>,
     terrain_handle: image::Handle,
     villager_handle: image::Handle,
+    kill_handle: image::Handle,
 }
 
 impl State {
@@ -381,6 +383,9 @@ impl State {
             ),
             villager_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_villager.png").as_slice(),
+            ),
+            kill_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/icon_kill.png").as_slice(),
             ),
         }
     }
@@ -475,8 +480,15 @@ impl State {
                         self.active_slot = idx;
                         self.panel_open = true;
                     }
+                    // Auto-launch idle agents on selection.
+                    if self.slots[idx].status == AgentStatus::Idle {
+                        self.slots[idx].launch()
+                    } else {
+                        Task::none()
+                    }
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
             Message::ClosePanel => {
                 self.panel_open = false;
@@ -636,18 +648,25 @@ impl State {
     }
 
     fn view_toolbar(&self, active: usize, slot: &AgentSlot) -> Element<'_, Message> {
-        let launch_btn = button("Launch").on_press_maybe(
-            (slot.status == AgentStatus::Idle).then_some(Message::Launch(active)),
-        );
         let status_label = match &slot.status {
             AgentStatus::Idle => text("\u{2014}"),
             AgentStatus::Pending => text("Pending\u{2026}"),
             AgentStatus::Ready(_) => text("Ready"),
         };
-        let kill_btn = button("Kill").on_press_maybe(
+        let kill_btn = button(
+            image(&self.kill_handle)
+                .content_fit(ContentFit::Contain)
+                .width(KILL_ICON_SIZE)
+                .height(KILL_ICON_SIZE),
+        )
+        .style(|_theme, _status| iced::widget::button::Style {
+            background: None,
+            ..Default::default()
+        })
+        .on_press_maybe(
             matches!(slot.status, AgentStatus::Ready(_)).then_some(Message::Kill(active)),
         );
-        row![launch_btn, status_label, kill_btn]
+        row![status_label, iced::widget::Space::new().width(Length::Fill), kill_btn]
             .spacing(SPACING_WIDE)
             .into()
     }
@@ -701,6 +720,10 @@ impl State {
 }
 
 pub fn run(cmd: Vec<String>) -> anyhow::Result<()> {
+    let icon = load_window_icon();
+    let mut win = iced::window::Settings::default();
+    win.icon = icon;
+
     iced::application(
         move || {
             let state = State::new(cmd.clone());
@@ -711,8 +734,17 @@ pub fn run(cmd: Vec<String>) -> anyhow::Result<()> {
         State::view,
     )
     .title("Seshat Swarm")
+    .window(win)
     .run()
     .map_err(|e| anyhow::anyhow!("iced: {e}"))
+}
+
+fn load_window_icon() -> Option<iced::window::Icon> {
+    let img = ::image::load_from_memory(include_bytes!("../assets/emblem_ptolemies.png"))
+        .ok()?
+        .into_rgba8();
+    let (w, h) = img.dimensions();
+    iced::window::icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
 // ── Unit tests ───────────────────────────────────────────────────────────────
@@ -927,6 +959,9 @@ mod tests {
     #[test]
     fn select_slot_preserves_output() {
         let mut state = State::new(vec!["echo".into()]);
+        // Mark both slots as Ready so SelectSlot doesn't auto-launch (which clears output).
+        state.slots[0].status = AgentStatus::Ready(1);
+        state.slots[1].status = AgentStatus::Ready(2);
         let _ = state.update(Message::OutputChunk {
             slot: 0,
             data: b"slot0 output".to_vec(),

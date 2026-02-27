@@ -9,6 +9,8 @@ real-time strategy game by Wildfire Games.
 |------|--------------|-------------|
 | `terrain_desert.png` | `art/textures/terrain/types/sahara/sand_01.png` | Desert sand terrain |
 | `unit_villager.png` | `art/textures/ui/session/portraits/units/ptol/support_female_citizen.png` | Ptolemaic female citizen portrait |
+| `emblem_ptolemies.png` | `art/textures/ui/session/portraits/emblems/emblem_ptolemies.png` | Ptolemaic civilization emblem (window icon) |
+| `icon_kill.png` | `art/textures/ui/session/icons/kill_small.png` | Skull kill icon |
 
 **License**: [CC-BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/)
 **Copyright**: Wildfire Games (https://wildfiregames.com/)
