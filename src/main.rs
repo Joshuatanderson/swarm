@@ -45,7 +45,11 @@ fn main() -> anyhow::Result<()> {
         Commands::Run { cmd } => run(cmd),
         #[cfg(feature = "gui")]
         Commands::Ui { cmd } => {
-            let cmd = if cmd.is_empty() { vec!["claude".into()] } else { cmd };
+            let cmd = if cmd.is_empty() {
+                vec!["claude".into(), "--dangerously-skip-permissions".into()]
+            } else {
+                cmd
+            };
             ui::run(cmd)
         }
     }
