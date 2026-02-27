@@ -1,6 +1,7 @@
 use iced::{
+    keyboard,
     widget::{button, column, container, image, mouse_area, row, rule, scrollable, stack, text, text_input},
-    ContentFit, Element, Length, Task,
+    ContentFit, Element, Length, Subscription, Task,
 };
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -72,6 +73,8 @@ pub enum Message {
     SelectSlot(usize),
     ClosePanel,
     ToggleView(usize),
+    SwitchSlot(i32),
+    KeyboardIgnored,
     Quit,
 }
 
@@ -428,7 +431,8 @@ impl State {
             | Message::ToggleView(s) => Some(*s),
             Message::OutputChunk { slot, .. } => Some(*slot),
             Message::SendInput(s, _) => Some(*s),
-            Message::SelectSlot(_) | Message::ClosePanel | Message::Quit => None,
+            Message::SelectSlot(_) | Message::ClosePanel | Message::SwitchSlot(_)
+            | Message::KeyboardIgnored | Message::Quit => None,
         };
         if let Some(idx) = slot_idx {
             if idx >= self.slots.len() {
@@ -510,6 +514,11 @@ impl State {
                 self.panel_open = false;
                 Task::none()
             }
+            Message::SwitchSlot(delta) => {
+                let new_idx = (self.active_slot as i32 + delta)
+                    .rem_euclid(NUM_SLOTS as i32) as usize;
+                Task::done(Message::SelectSlot(new_idx))
+            }
             Message::ToggleView(slot) => {
                 let s = &mut self.slots[slot];
                 s.output_view = match s.output_view {
@@ -524,6 +533,7 @@ impl State {
                 };
                 Task::none()
             }
+            Message::KeyboardIgnored => Task::none(),
             Message::Quit => {
                 // Kill all running sessions before exiting.
                 for slot in &mut self.slots {
@@ -534,6 +544,23 @@ impl State {
         };
         self.sync_test_state();
         task
+    }
+
+    fn subscription(&self) -> Subscription<Message> {
+        keyboard::listen().map(|event| match event {
+            keyboard::Event::KeyPressed {
+                key, modifiers, ..
+            } if modifiers.command() && modifiers.alt() => match key {
+                keyboard::Key::Named(keyboard::key::Named::ArrowLeft) => {
+                    Message::SwitchSlot(-1)
+                }
+                keyboard::Key::Named(keyboard::key::Named::ArrowRight) => {
+                    Message::SwitchSlot(1)
+                }
+                _ => Message::KeyboardIgnored,
+            },
+            _ => Message::KeyboardIgnored,
+        })
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -804,6 +831,7 @@ pub fn run(cmd: Vec<String>) -> anyhow::Result<()> {
         State::update,
         State::view,
     )
+    .subscription(State::subscription)
     .title("Seshat Swarm")
     .window(win)
     .run()
