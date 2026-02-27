@@ -1,5 +1,5 @@
 use iced::{
-    widget::{button, column, container, image, row, rule, scrollable, stack, text, text_input},
+    widget::{button, column, container, image, mouse_area, row, rule, scrollable, stack, text, text_input},
     ContentFit, Element, Length, Task,
 };
 use std::io::Write;
@@ -66,6 +66,7 @@ pub enum Message {
     InputSubmitted(usize),
     SendInput(usize, String),
     SelectSlot(usize),
+    ClosePanel,
     ToggleView(usize),
     Quit,
 }
@@ -407,7 +408,7 @@ impl State {
             | Message::ToggleView(s) => Some(*s),
             Message::OutputChunk { slot, .. } => Some(*slot),
             Message::SendInput(s, _) => Some(*s),
-            Message::SelectSlot(_) | Message::Quit => None,
+            Message::SelectSlot(_) | Message::ClosePanel | Message::Quit => None,
         };
         if let Some(idx) = slot_idx {
             if idx >= self.slots.len() {
@@ -475,6 +476,10 @@ impl State {
                         self.panel_open = true;
                     }
                 }
+                Task::none()
+            }
+            Message::ClosePanel => {
+                self.panel_open = false;
                 Task::none()
             }
             Message::ToggleView(slot) => {
@@ -621,10 +626,13 @@ impl State {
             Length::Fill
         };
 
-        container(map)
-            .width(map_width)
-            .height(Length::Fill)
-            .into()
+        mouse_area(
+            container(map)
+                .width(map_width)
+                .height(Length::Fill),
+        )
+        .on_press(Message::ClosePanel)
+        .into()
     }
 
     fn view_toolbar(&self, active: usize, slot: &AgentSlot) -> Element<'_, Message> {
