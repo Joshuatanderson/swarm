@@ -47,10 +47,12 @@ This split lives in `SendInput` (the universal input funnel), not per-caller.
 Never bypass this — it is the difference between input working and silently failing.
 
 # Decision points
-- At any architectural or approach decision point — especially where multiple
-  valid designs exist — stop and ask before proceeding. Do not guess or pick
-  silently. Examples: choice of IPC mechanism, threading model, data structure
-  for a buffer, API surface for a new module.
+- Stop and ask **only** when proceeding is unsafe or there is a genuine
+  architectural/pattern decision with multiple valid designs. Examples:
+  choice of IPC mechanism, threading model, data structure for a buffer,
+  API surface for a new module.
+- If proceeding is safe and the path is clear, just do it — don't block on
+  trivial choices or confirmations.
 
 # Workflow rules
 - Before starting, check whether a skill or /command already exists for the
@@ -68,6 +70,7 @@ Project agents live in `.claude/agents/`. Use these before writing ad-hoc prompt
 - `iced-expert` — Iced 0.14 API questions and UI changes
 - `e2e-writer` — writing new E2E tests using the UDS harness
 - `rust-tester` — test strategy, hard-to-deterministic tests, coverage gaps
+- `asset-search` — find files, URLs, config values, factual answers (haiku, cheap)
 
 # Destructive / irreversible actions
 - Never run destructive or hard-to-reverse operations (file deletions, force
