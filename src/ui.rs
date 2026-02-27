@@ -31,9 +31,6 @@ const CHAT_PANEL_PORTION: u16 = 3; // FillPortion(3) of 5 => ~60%
 // Unit isometric sprite layout.
 const UNIT_SPRITE_SIZE: f32 = 128.0;
 const UNIT_SPRITE_SPACING: f32 = 24.0;
-const UNIT_SHADOW_WIDTH: f32 = 96.0;
-const UNIT_SHADOW_HEIGHT: f32 = 32.0;
-const UNIT_SHADOW_OFFSET: f32 = 8.0;
 const UNIT_SELECTED_BORDER: f32 = 3.0;
 const UNIT_UNSELECTED_BORDER: f32 = 1.0;
 const FONT_UNIT_LABEL: f32 = 10.0;
@@ -56,6 +53,14 @@ const KILL_BUTTON_COLOR: iced::Color = iced::Color::from_rgb(0.8, 0.15, 0.15);
 // Channel buffer size for output streaming.
 const STREAM_BUFFER: usize = 32;
 
+// Bracketed paste mode escape sequences (DEC private mode 2004).
+// A proper terminal emulator wraps pasted text in these markers so the child
+// can distinguish paste from typed input.  An *empty* bracketed paste (start
+// immediately followed by end) acts as a paste trigger for programs like
+// Claude Code that also check the system clipboard for non-text data (images).
+const BRACKETED_PASTE_START: &str = "\x1b[200~";
+const BRACKETED_PASTE_END: &str = "\x1b[201~";
+
 // Status block detection: max lines that can be a status bar.
 const MAX_STATUS_LINES: usize = 3;
 
@@ -69,11 +74,9 @@ const MODE_BYPASS_BG: iced::Color = iced::Color::from_rgb(0.77, 0.21, 0.21);
 const MODE_TEXT_COLOR: iced::Color = iced::Color::WHITE;
 
 // Banner detection: block-drawing characters used in the Claude Code ASCII art logo.
+// The banner is a contiguous block at the top of the screen; any leading line that
+// contains one of these characters is part of the banner.
 const BANNER_BLOCK_CHARS: &str = "▀▄█▌▐░▒▓";
-// Minimum fraction of non-whitespace characters that must be block-drawing characters
-// for a line to be classified as banner art.  The Claude Code logo is almost entirely
-// block chars; slash command output has at most a few scattered special characters.
-const BANNER_DENSITY_THRESHOLD: f64 = 0.5;
 
 // Cursor display character (full block, same as standard terminal block cursor).
 const CURSOR_BLOCK: char = '█';
@@ -213,16 +216,18 @@ impl AgentSlot {
             return (String::new(), 0, 0);
         }
 
-        // Skip the Claude Code ASCII art banner at the top.  Banner lines have a
-        // high density of block-drawing characters.  We skip leading lines that are
-        // either blank or banner-dense, stopping at the first non-empty, non-banner
-        // line.  This avoids stripping slash command output that happens to contain
-        // a few scattered special characters.
+        // Skip the Claude Code ASCII art banner at the top.  The banner is a
+        // contiguous block of lines where the mascot art (block-drawing characters)
+        // sits on the left, sometimes with text labels on the right.  We skip all
+        // leading lines that are either blank or contain ANY block-drawing character.
+        // Once we hit a non-empty line with NO block chars, the banner is over —
+        // subsequent content may freely contain stray block chars without being
+        // stripped.
         let start = lines
             .iter()
             .position(|line| {
                 let t = line.trim();
-                !t.is_empty() && !is_banner_line(line)
+                !t.is_empty() && !has_block_chars(line)
             })
             .unwrap_or(0);
 
@@ -516,23 +521,12 @@ fn key_to_terminal_seq(
     None
 }
 
-/// Returns `true` if a line looks like part of the Claude Code ASCII art banner.
-///
-/// A banner line has a high density of block-drawing characters among its
-/// non-whitespace characters (at least `BANNER_DENSITY_THRESHOLD`).  Slash
-/// command output may contain a few special characters but nowhere near this
-/// density.
-fn is_banner_line(line: &str) -> bool {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return false;
-    }
-    let non_ws: usize = trimmed.chars().count();
-    let block_count: usize = trimmed
-        .chars()
-        .filter(|&c| BANNER_BLOCK_CHARS.contains(c))
-        .count();
-    (block_count as f64 / non_ws as f64) >= BANNER_DENSITY_THRESHOLD
+/// Returns `true` if the line contains any block-drawing character from
+/// `BANNER_BLOCK_CHARS`.  Used to detect the leading Claude Code banner: the
+/// mascot art always uses block characters, while real content (prompts, output)
+/// never does.
+fn has_block_chars(line: &str) -> bool {
+    line.chars().any(|c| BANNER_BLOCK_CHARS.contains(c))
 }
 
 /// Detect the status bar as the last non-blank block (≤3 lines) preceded by a
@@ -673,7 +667,8 @@ pub struct State {
     villager_portrait_handle: image::Handle,
     villager_iso_handle: image::Handle,
     villager_male_iso_handle: image::Handle,
-    shadow_handle: image::Handle,
+    shadow_female_handle: image::Handle,
+    shadow_male_handle: image::Handle,
     kill_handle: image::Handle,
     filtered_handle: image::Handle,
     raw_handle: image::Handle,
@@ -708,8 +703,11 @@ impl State {
             villager_male_iso_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_villager_male_iso.png").as_slice(),
             ),
-            shadow_handle: image::Handle::from_bytes(
-                include_bytes!("../assets/unit_shadow.png").as_slice(),
+            shadow_female_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/unit_villager_shadow.png").as_slice(),
+            ),
+            shadow_male_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/unit_villager_male_shadow.png").as_slice(),
             ),
             kill_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/icon_kill.png").as_slice(),
@@ -808,15 +806,32 @@ impl State {
                 Task::none()
             }
             Message::PtyPaste => clipboard::read().map(Message::PtyPasteResult),
-            Message::PtyPasteResult(Some(text)) => {
+            Message::PtyPasteResult(result) => {
                 let slot = self.active_slot;
-                if self.panel_open && self.slots[slot].session.is_some() {
-                    Task::done(Message::SendInput(slot, text))
-                } else {
-                    Task::none()
+                if !self.panel_open || self.slots[slot].session.is_none() {
+                    return Task::none();
+                }
+                let bracketed =
+                    self.slots[slot].vt_parser.screen().bracketed_paste();
+                match result {
+                    Some(text) if bracketed => {
+                        let payload = format!(
+                            "{BRACKETED_PASTE_START}{text}{BRACKETED_PASTE_END}"
+                        );
+                        Task::done(Message::SendInput(slot, payload))
+                    }
+                    Some(text) => Task::done(Message::SendInput(slot, text)),
+                    // Empty bracketed paste — signals the child to check the
+                    // system clipboard for non-text data (e.g. images).
+                    None if bracketed => {
+                        let payload = format!(
+                            "{BRACKETED_PASTE_START}{BRACKETED_PASTE_END}"
+                        );
+                        Task::done(Message::SendInput(slot, payload))
+                    }
+                    None => Task::none(),
                 }
             }
-            Message::PtyPasteResult(None) => Task::none(),
             Message::SendInput(slot, data) => {
                 self.slots[slot].log_input(data.as_bytes());
                 if let Some(ref session) = self.slots[slot].session {
@@ -1103,11 +1118,15 @@ impl State {
                 AgentStatus::Ready(_) => "ready",
             };
 
-            // Shadow ellipse underneath the unit sprite.
-            let shadow = image(&self.shadow_handle)
-                .content_fit(ContentFit::Fill)
-                .width(UNIT_SHADOW_WIDTH)
-                .height(UNIT_SHADOW_HEIGHT);
+            // Directional shadow (per-gender, pixel-aligned with sprite).
+            let shadow_handle = match s.gender {
+                crate::audio::Gender::Male => &self.shadow_male_handle,
+                crate::audio::Gender::Female => &self.shadow_female_handle,
+            };
+            let shadow = image(shadow_handle)
+                .content_fit(ContentFit::Contain)
+                .width(UNIT_SPRITE_SIZE)
+                .height(UNIT_SPRITE_SIZE);
 
             // Isometric unit sprite (gender-appropriate).
             let iso_handle = match s.gender {
@@ -1119,21 +1138,10 @@ impl State {
                 .width(UNIT_SPRITE_SIZE)
                 .height(UNIT_SPRITE_SIZE);
 
-            // Stack sprite over shadow: shadow at bottom, sprite above.
-            let unit_stack = stack![
-                // Shadow positioned at the bottom of the stack area.
-                container(shadow)
-                    .width(UNIT_SPRITE_SIZE)
-                    .height(UNIT_SPRITE_SIZE + UNIT_SHADOW_OFFSET)
-                    .align_x(iced::Alignment::Center)
-                    .align_y(iced::Alignment::End),
-                // Sprite fills the main area above the shadow.
-                container(sprite)
-                    .width(UNIT_SPRITE_SIZE)
-                    .height(UNIT_SPRITE_SIZE),
-            ]
-            .width(UNIT_SPRITE_SIZE)
-            .height(UNIT_SPRITE_SIZE + UNIT_SHADOW_OFFSET);
+            // Stack sprite over shadow — same dimensions, pixel-aligned.
+            let unit_stack = stack![shadow, sprite]
+                .width(UNIT_SPRITE_SIZE)
+                .height(UNIT_SPRITE_SIZE);
 
             let unit_btn = button(unit_stack)
                 .style(move |theme: &iced::Theme, status| {
@@ -1477,9 +1485,10 @@ mod tests {
     #[test]
     fn content_text_preserves_slash_command_output() {
         let mut state = State::new(vec!["echo".into()]);
-        // Slash command output with a few scattered special characters should NOT
-        // be stripped, even if a block char appears somewhere in the line.
-        let data = "Cost: $0.42 ░ total tokens: 1234\nContext: 5 files loaded\n";
+        // After the banner, a clean prompt line ends the banner region.
+        // Subsequent lines with stray block chars are content, not banner.
+        let data =
+            "▀▄█▌▐░▒▓▀▄█▌\n> run\nCost: $0.42 ░ total tokens: 1234\nContext: 5 files loaded\n";
         let _ = state.update(Message::OutputChunk {
             slot: 0,
             data: data.as_bytes().to_vec(),
@@ -1498,9 +1507,9 @@ mod tests {
     #[test]
     fn content_text_preserves_sparse_block_chars_after_banner() {
         let mut state = State::new(vec!["echo".into()]);
-        // Dense banner at top, then content with a stray block char — only the
-        // banner should be stripped.
-        let data = "▀▄█▌▐░▒▓▀▄█▌\nReal output with ░ indicator\n";
+        // Dense banner at top, then a clean line ends the banner region.
+        // A subsequent line with a stray block char is content, not banner.
+        let data = "▀▄█▌▐░▒▓▀▄█▌\n> prompt\nReal output with ░ indicator\n";
         let _ = state.update(Message::OutputChunk {
             slot: 0,
             data: data.as_bytes().to_vec(),
@@ -1574,21 +1583,18 @@ mod tests {
     }
 
     #[test]
-    fn is_banner_line_density_check() {
-        // Dense block chars → banner.
-        assert!(is_banner_line("█▀▀▄▄▌▐░▒▓"));
-        assert!(is_banner_line("  ▀▄█▌▐░  ")); // leading/trailing spaces ignored
+    fn has_block_chars_detects_banner() {
+        // Any block char → banner.
+        assert!(has_block_chars("█▀▀▄▄▌▐░▒▓"));
+        assert!(has_block_chars("  ▀▄█▌▐░  "));
+        assert!(has_block_chars("█▀▀ Logo Line"));
+        assert!(has_block_chars("▓▓▒▒  ▓▓▓▓  Claude Code v2.1.61"));
 
-        // Sparse block chars among normal text → not banner.
-        assert!(!is_banner_line("Cost: $0.42 ░ total"));
-        assert!(!is_banner_line("█▀▀ Logo Line"));
-
-        // Empty / whitespace-only → not banner.
-        assert!(!is_banner_line(""));
-        assert!(!is_banner_line("   "));
-
-        // No block chars at all → not banner.
-        assert!(!is_banner_line("Hello world"));
+        // No block chars → not banner.
+        assert!(!has_block_chars("Hello world"));
+        assert!(!has_block_chars("> What do you want?"));
+        assert!(!has_block_chars(""));
+        assert!(!has_block_chars("   "));
     }
 
     #[test]
