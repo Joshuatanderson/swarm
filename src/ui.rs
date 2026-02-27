@@ -1,6 +1,6 @@
 use iced::{
     keyboard,
-    widget::{button, column, container, image, mouse_area, row, rule, scrollable, stack, text, text_input},
+    widget::{button, column, container, image, mouse_area, row, rule, scrollable, stack, text, text_editor},
     ContentFit, Element, Length, Subscription, Task,
 };
 use std::io::Write;
@@ -52,6 +52,10 @@ const HOVER_ALPHA: f32 = 0.15;
 const DISABLED_ALPHA: f32 = 0.3;
 const KILL_BUTTON_COLOR: iced::Color = iced::Color::from_rgb(0.8, 0.15, 0.15);
 
+// Multi-line input area sizing (pixels).
+const INPUT_MIN_HEIGHT: f32 = 32.0;
+const INPUT_MAX_HEIGHT: f32 = 200.0; // ~8-10 lines of text before scrolling.
+
 // Channel buffer size for output streaming.
 const STREAM_BUFFER: usize = 32;
 
@@ -72,7 +76,7 @@ pub enum Message {
     Kill(usize),
     OutputChunk { slot: usize, data: Vec<u8> },
     OutputDone(usize),
-    InputChanged(usize, String),
+    InputAction(usize, text_editor::Action),
     InputSubmitted(usize),
     SendInput(usize, String),
     SelectSlot(usize),
@@ -108,7 +112,7 @@ pub struct AgentSlot {
     session_mailbox: Arc<Mutex<Option<(crate::session::SessionHandle, Vec<u8>)>>>,
     output_log: Vec<u8>,
     vt_parser: vt100::Parser,
-    input_text: String,
+    input_content: text_editor::Content,
     output_view: OutputView,
     log_file: Option<std::fs::File>,
     raw_log_cache: String,
@@ -124,7 +128,7 @@ impl AgentSlot {
             session_mailbox: Arc::new(Mutex::new(None)),
             output_log: Vec::new(),
             vt_parser: vt100::Parser::new(VT_ROWS, VT_COLS, VT_SCROLLBACK),
-            input_text: String::new(),
+            input_content: text_editor::Content::new(),
             output_view: OutputView::default(),
             log_file: None,
             raw_log_cache: String::new(),
@@ -438,7 +442,7 @@ impl State {
             | Message::LaunchFailed(s)
             | Message::Kill(s)
             | Message::OutputDone(s)
-            | Message::InputChanged(s, _)
+            | Message::InputAction(s, _)
             | Message::InputSubmitted(s)
             | Message::ToggleView(s) => Some(*s),
             Message::OutputChunk { slot, .. } => Some(*slot),
@@ -454,7 +458,15 @@ impl State {
 
         let task = match message {
             Message::Launch(slot) => self.slots[slot].launch(),
-            Message::SessionSpawned(slot) => self.slots[slot].session_spawned(),
+            Message::SessionSpawned(slot) => {
+                let task = self.slots[slot].session_spawned();
+                if matches!(self.slots[slot].status, AgentStatus::Ready(_)) {
+                    if let Some(ref audio) = self.audio {
+                        audio.play(crate::audio::SoundCategory::Acknowledge);
+                    }
+                }
+                task
+            }
             Message::LaunchFailed(slot) => {
                 self.slots[slot].status = AgentStatus::Idle;
                 Task::none()
@@ -476,13 +488,17 @@ impl State {
                 self.slots[slot].status = AgentStatus::Idle;
                 Task::none()
             }
-            Message::InputChanged(slot, value) => {
-                self.slots[slot].input_text = value;
+            Message::InputAction(slot, action) => {
+                self.slots[slot].input_content.perform(action);
                 Task::none()
             }
             Message::InputSubmitted(slot) => {
                 let s = &mut self.slots[slot];
-                let input = std::mem::take(&mut s.input_text);
+                let input = s.input_content.text();
+                s.input_content = text_editor::Content::new();
+                if let Some(ref audio) = self.audio {
+                    audio.play(crate::audio::SoundCategory::Action);
+                }
                 Task::done(Message::SendInput(slot, format!("{}\r", input)))
             }
             Message::SendInput(slot, data) => {
@@ -556,6 +572,9 @@ impl State {
                         OutputView::Filtered
                     }
                 };
+                if let Some(ref audio) = self.audio {
+                    audio.play(crate::audio::SoundCategory::Ui);
+                }
                 Task::none()
             }
             // KeyboardIgnored is a no-op: skip sync_test_state() to avoid
@@ -868,10 +887,32 @@ impl State {
             .into()
     }
 
-    fn view_input(&self, active: usize, slot: &AgentSlot) -> Element<'_, Message> {
-        text_input("Type here and press Enter\u{2026}", &slot.input_text)
-            .on_input(move |v| Message::InputChanged(active, v))
-            .on_submit(Message::InputSubmitted(active))
+    fn view_input<'a>(&'a self, active: usize, slot: &'a AgentSlot) -> Element<'a, Message> {
+        text_editor(&slot.input_content)
+            .placeholder("Type here and press Enter\u{2026}")
+            .on_action(move |action| Message::InputAction(active, action))
+            .key_binding(move |key_press| {
+                let is_enter = matches!(
+                    key_press.key,
+                    keyboard::Key::Named(keyboard::key::Named::Enter)
+                );
+                if is_enter {
+                    let insert_newline =
+                        key_press.modifiers.shift() || key_press.modifiers.alt();
+                    if insert_newline {
+                        Some(text_editor::Binding::Enter)
+                    } else {
+                        Some(text_editor::Binding::Custom(
+                            Message::InputSubmitted(active),
+                        ))
+                    }
+                } else {
+                    text_editor::Binding::from_key_press(key_press)
+                }
+            })
+            .height(Length::Shrink)
+            .min_height(INPUT_MIN_HEIGHT)
+            .max_height(INPUT_MAX_HEIGHT)
             .into()
     }
 
@@ -1101,10 +1142,10 @@ mod tests {
     #[test]
     fn input_submitted_clears_field() {
         let mut state = State::new(vec!["echo".into()]);
-        let _ = state.update(Message::InputChanged(0, "hello".into()));
-        assert_eq!(state.slots[0].input_text, "hello");
+        state.slots[0].input_content = text_editor::Content::with_text("hello");
+        assert_eq!(state.slots[0].input_content.text(), "hello");
         let _ = state.update(Message::InputSubmitted(0));
-        assert!(state.slots[0].input_text.is_empty());
+        assert!(state.slots[0].input_content.text().is_empty());
     }
 
     #[test]
@@ -1211,7 +1252,7 @@ mod tests {
         let _ = state.update(Message::Launch(99));
         let _ = state.update(Message::Kill(99));
         let _ = state.update(Message::OutputChunk { slot: 99, data: vec![1] });
-        let _ = state.update(Message::InputChanged(99, "x".into()));
+        let _ = state.update(Message::InputAction(99, text_editor::Action::Edit(text_editor::Edit::Insert('x'))));
         let _ = state.update(Message::SendInput(99, "x".into()));
         // If we got here without panicking, bounds check works.
         assert_eq!(state.slots[0].status, AgentStatus::Idle);
