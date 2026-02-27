@@ -2,6 +2,14 @@ use rand::Rng;
 use rodio::{Decoder, OutputStream, OutputStreamHandle, Sink};
 use std::io::Cursor;
 
+// ── Gender ─────────────────────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Gender {
+    Male,
+    Female,
+}
+
 // ── Sound categories ────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Copy)]
@@ -17,18 +25,32 @@ pub enum SoundCategory {
 impl SoundCategory {
     pub fn sounds(self) -> &'static [&'static [u8]] {
         match self {
-            SoundCategory::Death => &DEATH_SOUNDS,
-            SoundCategory::Acknowledge => &ACKNOWLEDGE_SOUNDS,
-            SoundCategory::Action => &ACTION_SOUNDS,
+            SoundCategory::Death => &FEMALE_DEATH_SOUNDS,
+            SoundCategory::Acknowledge => &FEMALE_ACKNOWLEDGE_SOUNDS,
+            SoundCategory::Action => &FEMALE_ACTION_SOUNDS,
             SoundCategory::Alarm => &ALARM_SOUNDS,
             SoundCategory::Ui => &UI_SOUNDS,
+        }
+    }
+
+    pub fn gendered_sounds(self, gender: Gender) -> &'static [&'static [u8]] {
+        match (self, gender) {
+            (SoundCategory::Death, Gender::Male) => &MALE_DEATH_SOUNDS,
+            (SoundCategory::Death, Gender::Female) => &FEMALE_DEATH_SOUNDS,
+            (SoundCategory::Acknowledge, Gender::Male) => &MALE_ACKNOWLEDGE_SOUNDS,
+            (SoundCategory::Acknowledge, Gender::Female) => &FEMALE_ACKNOWLEDGE_SOUNDS,
+            (SoundCategory::Action, Gender::Male) => &MALE_ACTION_SOUNDS,
+            (SoundCategory::Action, Gender::Female) => &FEMALE_ACTION_SOUNDS,
+            // Alarm and Ui are ungendered.
+            (SoundCategory::Alarm, _) => &ALARM_SOUNDS,
+            (SoundCategory::Ui, _) => &UI_SOUNDS,
         }
     }
 }
 
 // ── Embedded sound data ─────────────────────────────────────────────────────
 
-static DEATH_SOUNDS: [&[u8]; 12] = [
+static FEMALE_DEATH_SOUNDS: [&[u8]; 12] = [
     include_bytes!("../assets/sounds/death/female_death_01.ogg"),
     include_bytes!("../assets/sounds/death/female_death_02.ogg"),
     include_bytes!("../assets/sounds/death/female_death_03.ogg"),
@@ -43,14 +65,32 @@ static DEATH_SOUNDS: [&[u8]; 12] = [
     include_bytes!("../assets/sounds/death/female_death_12.ogg"),
 ];
 
-static ACKNOWLEDGE_SOUNDS: [&[u8]; 4] = [
+static MALE_DEATH_SOUNDS: [&[u8]; 12] = [
+    include_bytes!("../assets/sounds/death/male_death_01.ogg"),
+    include_bytes!("../assets/sounds/death/male_death_02.ogg"),
+    include_bytes!("../assets/sounds/death/male_death_03.ogg"),
+    include_bytes!("../assets/sounds/death/male_death_04.ogg"),
+    include_bytes!("../assets/sounds/death/male_death_05.ogg"),
+    include_bytes!("../assets/sounds/death/male_death_06.ogg"),
+    include_bytes!("../assets/sounds/death/male_death_07.ogg"),
+    include_bytes!("../assets/sounds/death/male_death_08.ogg"),
+    include_bytes!("../assets/sounds/death/male_death_09.ogg"),
+    include_bytes!("../assets/sounds/death/male_death_10.ogg"),
+    include_bytes!("../assets/sounds/death/male_death_11.ogg"),
+    include_bytes!("../assets/sounds/death/male_death_12.ogg"),
+];
+
+static FEMALE_ACKNOWLEDGE_SOUNDS: [&[u8]; 2] = [
     include_bytes!("../assets/sounds/voice_acknowledge/female_my_lord_1.ogg"),
     include_bytes!("../assets/sounds/voice_acknowledge/female_what_is_it_1.ogg"),
+];
+
+static MALE_ACKNOWLEDGE_SOUNDS: [&[u8]; 2] = [
     include_bytes!("../assets/sounds/voice_acknowledge/male_my_lord_1.ogg"),
     include_bytes!("../assets/sounds/voice_acknowledge/male_what_is_it_1.ogg"),
 ];
 
-static ACTION_SOUNDS: [&[u8]; 29] = [
+static FEMALE_ACTION_SOUNDS: [&[u8]; 13] = [
     include_bytes!("../assets/sounds/voice_action/female_attack_1.ogg"),
     include_bytes!("../assets/sounds/voice_action/female_build_1.ogg"),
     include_bytes!("../assets/sounds/voice_action/female_fish_1.ogg"),
@@ -64,6 +104,9 @@ static ACTION_SOUNDS: [&[u8]; 29] = [
     include_bytes!("../assets/sounds/voice_action/female_repair_1.ogg"),
     include_bytes!("../assets/sounds/voice_action/female_walk_1.ogg"),
     include_bytes!("../assets/sounds/voice_action/female_work_land_1.ogg"),
+];
+
+static MALE_ACTION_SOUNDS: [&[u8]; 16] = [
     include_bytes!("../assets/sounds/voice_action/male_attack_1.ogg"),
     include_bytes!("../assets/sounds/voice_action/male_build_1.ogg"),
     include_bytes!("../assets/sounds/voice_action/male_fight_1.ogg"),
@@ -123,6 +166,15 @@ impl AudioEngine {
 
     pub fn play(&self, category: SoundCategory) {
         let sounds = category.sounds();
+        self.play_from(sounds);
+    }
+
+    pub fn play_gendered(&self, category: SoundCategory, gender: Gender) {
+        let sounds = category.gendered_sounds(gender);
+        self.play_from(sounds);
+    }
+
+    fn play_from(&self, sounds: &[&'static [u8]]) {
         let index = rand::rng().random_range(0..sounds.len());
         let data = sounds[index];
         let cursor = Cursor::new(data);
@@ -149,6 +201,8 @@ mod tests {
         SoundCategory::Ui,
     ];
 
+    const ALL_GENDERS: [Gender; 2] = [Gender::Male, Gender::Female];
+
     #[test]
     fn all_categories_have_sounds() {
         for cat in ALL_CATEGORIES {
@@ -160,6 +214,18 @@ mod tests {
     }
 
     #[test]
+    fn all_gendered_categories_have_sounds() {
+        for cat in ALL_CATEGORIES {
+            for gender in ALL_GENDERS {
+                assert!(
+                    !cat.gendered_sounds(gender).is_empty(),
+                    "{cat:?} / {gender:?} has no sounds",
+                );
+            }
+        }
+    }
+
+    #[test]
     fn all_sounds_decode_successfully() {
         for cat in ALL_CATEGORIES {
             for (i, data) in cat.sounds().iter().enumerate() {
@@ -167,6 +233,20 @@ mod tests {
                 Decoder::new(cursor).unwrap_or_else(|e| {
                     panic!("{cat:?} sound {i} failed to decode: {e}");
                 });
+            }
+        }
+    }
+
+    #[test]
+    fn all_gendered_sounds_decode_successfully() {
+        for cat in ALL_CATEGORIES {
+            for gender in ALL_GENDERS {
+                for (i, data) in cat.gendered_sounds(gender).iter().enumerate() {
+                    let cursor = Cursor::new(*data);
+                    Decoder::new(cursor).unwrap_or_else(|e| {
+                        panic!("{cat:?} / {gender:?} sound {i} failed to decode: {e}");
+                    });
+                }
             }
         }
     }

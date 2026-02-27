@@ -3,6 +3,7 @@ use iced::{
     widget::{button, column, container, image, mouse_area, row, rule, scrollable, stack, text, text_editor},
     ContentFit, Element, Length, Subscription, Task,
 };
+use rand::Rng;
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
@@ -51,6 +52,7 @@ const BORDER_WIDTH: f32 = 1.0;
 const HOVER_ALPHA: f32 = 0.15;
 const DISABLED_ALPHA: f32 = 0.3;
 const KILL_BUTTON_COLOR: iced::Color = iced::Color::from_rgb(0.8, 0.15, 0.15);
+const MUTE_BUTTON_BG: iced::Color = iced::Color::from_rgb(0.5, 0.5, 0.5);
 
 // Multi-line input area sizing (pixels).
 const INPUT_MIN_HEIGHT: f32 = 32.0;
@@ -61,6 +63,13 @@ const STREAM_BUFFER: usize = 32;
 
 // Status block detection: max lines that can be a status bar.
 const MAX_STATUS_LINES: usize = 3;
+
+// Banner detection: block-drawing characters used in the Claude Code ASCII art logo.
+const BANNER_BLOCK_CHARS: &str = "▀▄█▌▐░▒▓";
+// Minimum fraction of non-whitespace characters that must be block-drawing characters
+// for a line to be classified as banner art.  The Claude Code logo is almost entirely
+// block chars; slash command output has at most a few scattered special characters.
+const BANNER_DENSITY_THRESHOLD: f64 = 0.5;
 
 // Byte formatting thresholds.
 const KB: usize = 1024;
@@ -84,7 +93,9 @@ pub enum Message {
     ToggleView(usize),
     SwitchSlot(i32),
     SelectAnySlot,
+    PtyKeystroke(String),
     KeyboardIgnored,
+    ToggleMute,
     Quit,
 }
 
@@ -108,6 +119,7 @@ pub struct AgentSlot {
     id: usize,
     cmd: Vec<String>,
     status: AgentStatus,
+    gender: crate::audio::Gender,
     session: Option<crate::session::SessionHandle>,
     session_mailbox: Arc<Mutex<Option<(crate::session::SessionHandle, Vec<u8>)>>>,
     output_log: Vec<u8>,
@@ -120,10 +132,16 @@ pub struct AgentSlot {
 
 impl AgentSlot {
     fn new(id: usize, cmd: Vec<String>) -> Self {
+        let gender = if rand::rng().random_bool(0.5) {
+            crate::audio::Gender::Male
+        } else {
+            crate::audio::Gender::Female
+        };
         Self {
             id,
             cmd,
             status: AgentStatus::Idle,
+            gender,
             session: None,
             session_mailbox: Arc::new(Mutex::new(None)),
             output_log: Vec::new(),
@@ -160,12 +178,16 @@ impl AgentSlot {
             return String::new();
         }
 
-        // Skip banner/logo at top (lines containing block drawing characters).
+        // Skip the Claude Code ASCII art banner at the top.  Banner lines have a
+        // high density of block-drawing characters.  We skip leading lines that are
+        // either blank or banner-dense, stopping at the first non-empty, non-banner
+        // line.  This avoids stripping slash command output that happens to contain
+        // a few scattered special characters.
         let start = lines
             .iter()
             .position(|line| {
                 let t = line.trim();
-                !t.is_empty() && !t.chars().any(|c| "▀▄█▌▐░▒▓".contains(c))
+                !t.is_empty() && !is_banner_line(line)
             })
             .unwrap_or(0);
 
@@ -299,6 +321,25 @@ fn ctrl_split_point(bytes: &[u8]) -> usize {
     bytes.len() - bytes.iter().rev().take_while(|&&b| b < 0x20 && b != b'\t').count()
 }
 
+/// Returns `true` if a line looks like part of the Claude Code ASCII art banner.
+///
+/// A banner line has a high density of block-drawing characters among its
+/// non-whitespace characters (at least `BANNER_DENSITY_THRESHOLD`).  Slash
+/// command output may contain a few special characters but nowhere near this
+/// density.
+fn is_banner_line(line: &str) -> bool {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let non_ws: usize = trimmed.chars().count();
+    let block_count: usize = trimmed
+        .chars()
+        .filter(|&c| BANNER_BLOCK_CHARS.contains(c))
+        .count();
+    (block_count as f64 / non_ws as f64) >= BANNER_DENSITY_THRESHOLD
+}
+
 /// Detect the status bar as the last non-blank block (≤3 lines) preceded by a
 /// blank line.  Returns the starting line index of the status block, or `None`
 /// if no such block exists.  `min_start` is the earliest line index to consider
@@ -382,11 +423,15 @@ pub struct State {
     terrain_handle: image::Handle,
     villager_portrait_handle: image::Handle,
     villager_iso_handle: image::Handle,
+    villager_male_iso_handle: image::Handle,
     shadow_handle: image::Handle,
     kill_handle: image::Handle,
     filtered_handle: image::Handle,
     raw_handle: image::Handle,
     audio: Option<crate::audio::AudioEngine>,
+    muted: bool,
+    muted_handle: image::Handle,
+    unmuted_handle: image::Handle,
 }
 
 impl State {
@@ -408,6 +453,9 @@ impl State {
             villager_iso_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_villager_iso.png").as_slice(),
             ),
+            villager_male_iso_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/unit_villager_male_iso.png").as_slice(),
+            ),
             shadow_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_shadow.png").as_slice(),
             ),
@@ -421,6 +469,13 @@ impl State {
                 include_bytes!("../assets/icon_raw.png").as_slice(),
             ),
             audio: crate::audio::AudioEngine::new(),
+            muted: false,
+            muted_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/icon_muted.png").as_slice(),
+            ),
+            unmuted_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/icon_unmuted.png").as_slice(),
+            ),
         }
     }
 
@@ -448,7 +503,9 @@ impl State {
             Message::OutputChunk { slot, .. } => Some(*slot),
             Message::SendInput(s, _) => Some(*s),
             Message::SelectSlot(_) | Message::ClosePanel | Message::SwitchSlot(_)
-            | Message::SelectAnySlot | Message::KeyboardIgnored | Message::Quit => None,
+            | Message::SelectAnySlot | Message::PtyKeystroke(_)
+            | Message::KeyboardIgnored | Message::ToggleMute
+            | Message::Quit => None,
         };
         if let Some(idx) = slot_idx {
             if idx >= self.slots.len() {
@@ -461,8 +518,13 @@ impl State {
             Message::SessionSpawned(slot) => {
                 let task = self.slots[slot].session_spawned();
                 if matches!(self.slots[slot].status, AgentStatus::Ready(_)) {
-                    if let Some(ref audio) = self.audio {
-                        audio.play(crate::audio::SoundCategory::Acknowledge);
+                    if !self.muted {
+                        if let Some(ref audio) = self.audio {
+                            audio.play_gendered(
+                                crate::audio::SoundCategory::Acknowledge,
+                                self.slots[slot].gender,
+                            );
+                        }
                     }
                 }
                 task
@@ -472,10 +534,13 @@ impl State {
                 Task::none()
             }
             Message::Kill(slot) => {
+                let gender = self.slots[slot].gender;
                 self.slots[slot].kill();
                 self.panel_open = false;
-                if let Some(ref audio) = self.audio {
-                    audio.play(crate::audio::SoundCategory::Death);
+                if !self.muted {
+                    if let Some(ref audio) = self.audio {
+                        audio.play_gendered(crate::audio::SoundCategory::Death, gender);
+                    }
                 }
                 Task::none()
             }
@@ -495,9 +560,12 @@ impl State {
             Message::InputSubmitted(slot) => {
                 let s = &mut self.slots[slot];
                 let input = s.input_content.text();
+                let gender = s.gender;
                 s.input_content = text_editor::Content::new();
-                if let Some(ref audio) = self.audio {
-                    audio.play(crate::audio::SoundCategory::Action);
+                if !self.muted {
+                    if let Some(ref audio) = self.audio {
+                        audio.play_gendered(crate::audio::SoundCategory::Action, gender);
+                    }
                 }
                 Task::done(Message::SendInput(slot, format!("{}\r", input)))
             }
@@ -548,6 +616,14 @@ impl State {
                 self.panel_open = false;
                 Task::none()
             }
+            Message::PtyKeystroke(seq) => {
+                let slot = self.active_slot;
+                if self.slots[slot].session.is_some() {
+                    Task::done(Message::SendInput(slot, seq))
+                } else {
+                    Task::none()
+                }
+            }
             Message::SwitchSlot(delta) => {
                 let new_idx = (self.active_slot as i32 + delta)
                     .rem_euclid(NUM_SLOTS as i32) as usize;
@@ -572,9 +648,15 @@ impl State {
                         OutputView::Filtered
                     }
                 };
-                if let Some(ref audio) = self.audio {
-                    audio.play(crate::audio::SoundCategory::Ui);
+                if !self.muted {
+                    if let Some(ref audio) = self.audio {
+                        audio.play(crate::audio::SoundCategory::Ui);
+                    }
                 }
+                Task::none()
+            }
+            Message::ToggleMute => {
+                self.muted = !self.muted;
                 Task::none()
             }
             // KeyboardIgnored is a no-op: skip sync_test_state() to avoid
@@ -610,16 +692,32 @@ impl State {
                 modifiers,
                 ..
             } if c.as_ref() == "l" && modifiers.is_empty() => Message::SelectAnySlot,
-            // Escape or Cmd+. → close panel.
-            keyboard::Event::KeyPressed {
-                key: keyboard::Key::Named(keyboard::key::Named::Escape),
-                ..
-            } => Message::ClosePanel,
+            // Cmd+. → close panel.
             keyboard::Event::KeyPressed {
                 key: keyboard::Key::Character(c),
                 modifiers,
                 ..
             } if c.as_ref() == "." && modifiers.command() => Message::ClosePanel,
+            // Escape → forward to PTY (dismiss autocomplete / menus).
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                modifiers,
+                ..
+            } if modifiers.is_empty() => Message::PtyKeystroke("\x1b".into()),
+            // Ctrl+C → forward to PTY (interrupt generation).
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(c),
+                modifiers,
+                ..
+            } if c.as_ref() == "c" && modifiers.control() => {
+                Message::PtyKeystroke("\x03".into())
+            }
+            // Shift+Tab → forward to PTY (cycle permission modes).
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Tab),
+                modifiers,
+                ..
+            } if modifiers.shift() => Message::PtyKeystroke("\x1b[Z".into()),
             _ => Message::KeyboardIgnored,
         })
     }
@@ -686,10 +784,34 @@ impl State {
             .spacing(SPACING_TIGHT)
             .align_y(iced::Alignment::Center);
 
+        let mute_icon_handle = if self.muted {
+            &self.muted_handle
+        } else {
+            &self.unmuted_handle
+        };
+        let mute_icon = image(mute_icon_handle)
+            .content_fit(ContentFit::Contain)
+            .width(TOPBAR_ICON_SIZE)
+            .height(TOPBAR_ICON_SIZE);
+        let muted = self.muted;
+        let mute_btn = button(mute_icon)
+            .on_press(Message::ToggleMute)
+            .style(move |theme: &iced::Theme, status| {
+                if muted {
+                    let mut appearance = outlined_style(theme, status);
+                    appearance.background = Some(iced::Background::Color(MUTE_BUTTON_BG));
+                    appearance
+                } else {
+                    outlined_style(theme, status)
+                }
+            })
+            .padding(SPACING_TIGHT);
+
         row![
             text("Seshat Swarm").size(FONT_TITLE),
             iced::widget::Space::new().width(Length::Fill),
             unit_group,
+            mute_btn,
         ]
         .spacing(SPACING_NORMAL)
         .align_y(iced::Alignment::Center)
@@ -719,8 +841,12 @@ impl State {
                 .width(UNIT_SHADOW_WIDTH)
                 .height(UNIT_SHADOW_HEIGHT);
 
-            // Isometric unit sprite.
-            let sprite = image(&self.villager_iso_handle)
+            // Isometric unit sprite (gender-appropriate).
+            let iso_handle = match s.gender {
+                crate::audio::Gender::Male => &self.villager_male_iso_handle,
+                crate::audio::Gender::Female => &self.villager_iso_handle,
+            };
+            let sprite = image(iso_handle)
                 .content_fit(ContentFit::Contain)
                 .width(UNIT_SPRITE_SIZE)
                 .height(UNIT_SPRITE_SIZE);
@@ -1048,8 +1174,8 @@ mod tests {
     #[test]
     fn content_text_strips_banner_lines() {
         let mut state = State::new(vec!["echo".into()]);
-        // Simulate a banner with block characters followed by real content.
-        let data = "█▀▀ Logo Line\nActual content here\n";
+        // Simulate a dense banner (>50% block chars) followed by real content.
+        let data = "█▀▀▄▄▌▐░▒▓█▀\n▓▒░█▌▐▀▄█▓▒░\nActual content here\n";
         let _ = state.update(Message::OutputChunk {
             slot: 0,
             data: data.as_bytes().to_vec(),
@@ -1062,6 +1188,44 @@ mod tests {
         assert!(
             content.contains("Actual content here"),
             "real content should remain, got: {content:?}"
+        );
+    }
+
+    #[test]
+    fn content_text_preserves_slash_command_output() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Slash command output with a few scattered special characters should NOT
+        // be stripped, even if a block char appears somewhere in the line.
+        let data = "Cost: $0.42 ░ total tokens: 1234\nContext: 5 files loaded\n";
+        let _ = state.update(Message::OutputChunk {
+            slot: 0,
+            data: data.as_bytes().to_vec(),
+        });
+        let content = state.slots[0].content_text();
+        assert!(
+            content.contains("Cost: $0.42"),
+            "slash command output should be preserved, got: {content:?}"
+        );
+        assert!(
+            content.contains("Context: 5 files loaded"),
+            "slash command output should be preserved, got: {content:?}"
+        );
+    }
+
+    #[test]
+    fn content_text_preserves_sparse_block_chars_after_banner() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Dense banner at top, then content with a stray block char — only the
+        // banner should be stripped.
+        let data = "▀▄█▌▐░▒▓▀▄█▌\nReal output with ░ indicator\n";
+        let _ = state.update(Message::OutputChunk {
+            slot: 0,
+            data: data.as_bytes().to_vec(),
+        });
+        let content = state.slots[0].content_text();
+        assert!(
+            content.contains("Real output with"),
+            "content with sparse block chars should be preserved, got: {content:?}"
         );
     }
 
@@ -1124,6 +1288,24 @@ mod tests {
             status.contains("Bottom status"),
             "status should have status text, got: {status:?}"
         );
+    }
+
+    #[test]
+    fn is_banner_line_density_check() {
+        // Dense block chars → banner.
+        assert!(is_banner_line("█▀▀▄▄▌▐░▒▓"));
+        assert!(is_banner_line("  ▀▄█▌▐░  ")); // leading/trailing spaces ignored
+
+        // Sparse block chars among normal text → not banner.
+        assert!(!is_banner_line("Cost: $0.42 ░ total"));
+        assert!(!is_banner_line("█▀▀ Logo Line"));
+
+        // Empty / whitespace-only → not banner.
+        assert!(!is_banner_line(""));
+        assert!(!is_banner_line("   "));
+
+        // No block chars at all → not banner.
+        assert!(!is_banner_line("Hello world"));
     }
 
     #[test]
@@ -1282,6 +1464,14 @@ mod tests {
         let mut state = State::new(vec!["echo".into()]);
         // No session → send_input should not panic.
         let _ = state.update(Message::SendInput(0, "hello\r".into()));
+        assert_eq!(state.slots[0].status, AgentStatus::Idle);
+    }
+
+    #[test]
+    fn pty_keystroke_without_session_is_noop() {
+        let mut state = State::new(vec!["echo".into()]);
+        // No session → PtyKeystroke should not panic.
+        let _ = state.update(Message::PtyKeystroke("\x03".into()));
         assert_eq!(state.slots[0].status, AgentStatus::Idle);
     }
 
