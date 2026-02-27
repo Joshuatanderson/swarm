@@ -263,7 +263,7 @@ fn cat_echo_round_trip() {
     // Send input to cat — it should echo it back.
     fire(
         &mut writer,
-        r#"{"cmd":"send_input","data":"hello from test\n"}"#,
+        r#"{"cmd":"send_input","data":"hello from test\r"}"#,
     );
 
     // Wait for the echoed input to appear in both raw output and display content.
@@ -390,11 +390,11 @@ fn dual_instance_independent_output() {
     // Send different inputs to each slot.
     fire(
         &mut writer,
-        r#"{"cmd":"send_input","slot":0,"data":"alpha\n"}"#,
+        r#"{"cmd":"send_input","slot":0,"data":"alpha\r"}"#,
     );
     fire(
         &mut writer,
-        r#"{"cmd":"send_input","slot":1,"data":"bravo\n"}"#,
+        r#"{"cmd":"send_input","slot":1,"data":"bravo\r"}"#,
     );
 
     // Verify each slot got its own output (raw and displayed).

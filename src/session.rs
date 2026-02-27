@@ -274,7 +274,7 @@ mod gui_tests {
 
         // Now send input — cat should echo it back.
         handle
-            .send(b"test123\r\n")
+            .send(b"test123\r")
             .expect("send() should succeed");
 
         // Collect output until we see "test123" echoed back.
@@ -330,7 +330,7 @@ mod gui_tests {
         }
 
         // send() should return Ok when the child is alive.
-        let result = handle.send(b"ping\r\n");
+        let result = handle.send(b"ping\r");
         assert!(
             result.is_ok(),
             "send() should return Ok, got: {:?}",

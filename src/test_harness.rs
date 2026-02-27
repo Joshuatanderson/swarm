@@ -7,10 +7,12 @@
 //!   {"cmd":"kill"}                  or  {"cmd":"kill","slot":1}
 //!   {"cmd":"status"}               or  {"cmd":"status","slot":1}
 //!   {"cmd":"output"}               or  {"cmd":"output","slot":1}
+//!   {"cmd":"content"}              or  {"cmd":"content","slot":1}
 //!   {"cmd":"send_input","data":"x"} or  {"cmd":"send_input","data":"x","slot":1}
 
 use crate::ui::{AgentStatus, Message};
 use iced::Task;
+use serde::Deserialize;
 use std::io::{BufRead, Write};
 use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
@@ -44,6 +46,15 @@ impl TestState {
     }
 }
 
+#[derive(Deserialize)]
+struct Command {
+    cmd: String,
+    #[serde(default)]
+    slot: usize,
+    #[serde(default)]
+    data: Option<String>,
+}
+
 /// Start the test harness if SESHAT_TEST_SOCKET is set.
 pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
     let path = match std::env::var("SESHAT_TEST_SOCKET") {
@@ -64,8 +75,6 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
                     Err(_) => return,
                 };
 
-                // Accept connections in a loop so clients can reconnect
-                // (e.g. repeated debug queries against a live instance).
                 for stream_result in listener.incoming() {
                     let Ok(stream) = stream_result else { break };
 
@@ -79,51 +88,93 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
                             continue;
                         }
 
-                        let slot = parse_slot(&line);
+                        let parsed: Command = match serde_json::from_str(&line) {
+                            Ok(c) => c,
+                            Err(e) => {
+                                let resp = format!(
+                                    "{{\"error\":\"{}\"}}\n",
+                                    e.to_string().replace('"', "\\\"")
+                                );
+                                let _ = writer.write_all(resp.as_bytes());
+                                let _ = writer.flush();
+                                continue;
+                            }
+                        };
 
-                        if line.contains("\"quit\"") {
-                            let _ =
-                                futures::executor::block_on(sender.send(Message::Quit));
-                            return; // quit exits the listener entirely
-                        } else if line.contains("\"launch\"") {
-                            let _ = futures::executor::block_on(
-                                sender.send(Message::Launch(slot)),
+                        if parsed.slot >= NUM_SLOTS {
+                            let resp = format!(
+                                "{{\"error\":\"slot {} out of range (max {})\"}}\n",
+                                parsed.slot,
+                                NUM_SLOTS - 1
                             );
-                        } else if line.contains("\"kill\"") {
-                            let _ =
-                                futures::executor::block_on(sender.send(Message::Kill(slot)));
-                        } else if line.contains("\"send_input\"") {
-                            if let Some(data) = parse_data(&line) {
+                            let _ = writer.write_all(resp.as_bytes());
+                            let _ = writer.flush();
+                            continue;
+                        }
+
+                        match parsed.cmd.as_str() {
+                            "quit" => {
                                 let _ = futures::executor::block_on(
-                                    sender.send(Message::SendInput(slot, data)),
+                                    sender.send(Message::Quit),
+                                );
+                                return;
+                            }
+                            "launch" => {
+                                let _ = futures::executor::block_on(
+                                    sender.send(Message::Launch(parsed.slot)),
                                 );
                             }
-                        } else if line.contains("\"status\"") {
-                            let state = shared.lock().unwrap();
-                            let status_str = match &state.slots[slot].status {
-                                AgentStatus::Idle => "idle",
-                                AgentStatus::Pending => "pending",
-                                AgentStatus::Ready(_) => "ready",
-                            };
-                            let resp = format!("{{\"status\":\"{status_str}\"}}\n");
-                            let _ = writer.write_all(resp.as_bytes());
-                            let _ = writer.flush();
-                        } else if line.contains("\"content\"") {
-                            let state = shared.lock().unwrap();
-                            let hex =
-                                hex_encode(state.slots[slot].content_text.as_bytes());
-                            let resp = format!("{{\"content\":\"{hex}\"}}\n");
-                            let _ = writer.write_all(resp.as_bytes());
-                            let _ = writer.flush();
-                        } else if line.contains("\"output\"") {
-                            let state = shared.lock().unwrap();
-                            let hex = hex_encode(&state.slots[slot].output_log);
-                            let resp = format!("{{\"output\":\"{hex}\"}}\n");
-                            let _ = writer.write_all(resp.as_bytes());
-                            let _ = writer.flush();
+                            "kill" => {
+                                let _ = futures::executor::block_on(
+                                    sender.send(Message::Kill(parsed.slot)),
+                                );
+                            }
+                            "send_input" => {
+                                if let Some(data) = parsed.data {
+                                    let _ = futures::executor::block_on(
+                                        sender.send(Message::SendInput(parsed.slot, data)),
+                                    );
+                                }
+                            }
+                            "status" => {
+                                let state = shared.lock().unwrap();
+                                let status_str = match &state.slots[parsed.slot].status {
+                                    AgentStatus::Idle => "idle",
+                                    AgentStatus::Pending => "pending",
+                                    AgentStatus::Ready(_) => "ready",
+                                };
+                                let resp = format!("{{\"status\":\"{status_str}\"}}\n");
+                                let _ = writer.write_all(resp.as_bytes());
+                                let _ = writer.flush();
+                            }
+                            "content" => {
+                                let hex = {
+                                    let state = shared.lock().unwrap();
+                                    hex_encode(state.slots[parsed.slot].content_text.as_bytes())
+                                };
+                                let resp = format!("{{\"content\":\"{hex}\"}}\n");
+                                let _ = writer.write_all(resp.as_bytes());
+                                let _ = writer.flush();
+                            }
+                            "output" => {
+                                let hex = {
+                                    let state = shared.lock().unwrap();
+                                    hex_encode(&state.slots[parsed.slot].output_log)
+                                };
+                                let resp = format!("{{\"output\":\"{hex}\"}}\n");
+                                let _ = writer.write_all(resp.as_bytes());
+                                let _ = writer.flush();
+                            }
+                            other => {
+                                let resp = format!(
+                                    "{{\"error\":\"unknown command: {}\"}}\n",
+                                    other.replace('"', "\\\"")
+                                );
+                                let _ = writer.write_all(resp.as_bytes());
+                                let _ = writer.flush();
+                            }
                         }
                     }
-                    // Client disconnected — loop back to accept next connection.
                 }
 
                 let _ = done_tx.send(());
@@ -132,26 +183,6 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
             let _ = done_rx.await;
         },
     ))
-}
-
-/// Extract `"slot":N` from JSON, defaulting to 0.
-fn parse_slot(line: &str) -> usize {
-    if let Some(pos) = line.find("\"slot\":") {
-        let rest = &line[pos + 7..];
-        let digit_end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
-        rest[..digit_end].parse().unwrap_or(0)
-    } else {
-        0
-    }
-}
-
-/// Extract `"data":"..."` from JSON.
-fn parse_data(line: &str) -> Option<String> {
-    let marker = "\"data\":\"";
-    let start = line.find(marker)? + marker.len();
-    let end = line[start..].find('"')? + start;
-    // Unescape \n
-    Some(line[start..end].replace("\\n", "\n"))
 }
 
 fn hex_encode(bytes: &[u8]) -> String {

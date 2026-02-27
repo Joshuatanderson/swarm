@@ -2,6 +2,7 @@ use iced::{
     widget::{button, column, container, row, rule, scrollable, text, text_input},
     Element, Length, Task,
 };
+use std::io::Write;
 use std::sync::{Arc, Mutex};
 
 const NUM_SLOTS: usize = 2;
@@ -54,6 +55,8 @@ pub struct AgentSlot {
     vt_parser: vt100::Parser,
     input_text: String,
     output_view: OutputView,
+    log_file: Option<std::fs::File>,
+    raw_log_cache: String,
 }
 
 impl AgentSlot {
@@ -69,12 +72,27 @@ impl AgentSlot {
             vt_parser: vt100::Parser::new(VT_ROWS, VT_COLS, VT_SCROLLBACK),
             input_text: String::new(),
             output_view: OutputView::default(),
+            log_file: None,
+            raw_log_cache: String::new(),
         }
     }
 
     fn append_output(&mut self, data: &[u8]) {
         self.output_log.extend(data);
         self.vt_parser.process(data);
+        if let Some(ref mut f) = self.log_file {
+            let _ = f.write_all(data);
+            let _ = f.flush();
+        }
+    }
+
+    fn log_input(&mut self, data: &[u8]) {
+        if let Some(ref mut f) = self.log_file {
+            let _ = f.write_all(b"\n<<< INPUT >>>\n");
+            let _ = f.write_all(data);
+            let _ = f.write_all(b"\n<<< /INPUT >>>\n");
+            let _ = f.flush();
+        }
     }
 
     fn content_text(&self) -> String {
@@ -110,8 +128,9 @@ impl AgentSlot {
         lines[start..trimmed_end].join("\n")
     }
 
-    fn raw_text(&self) -> String {
-        self.vt_parser.screen().contents()
+    fn load_raw_log(&mut self) {
+        let path = format!("/tmp/seshat-slot-{}.log", self.id);
+        self.raw_log_cache = std::fs::read_to_string(&path).unwrap_or_default();
     }
 
     fn status_text(&self) -> String {
@@ -136,6 +155,10 @@ impl AgentSlot {
         if self.status != AgentStatus::Idle {
             return Task::none();
         }
+        self.output_log.clear();
+        self.vt_parser = vt100::Parser::new(VT_ROWS, VT_COLS, VT_SCROLLBACK);
+        self.log_file = std::fs::File::create(format!("/tmp/seshat-slot-{}.log", self.id))
+            .ok();
         self.status = AgentStatus::Pending;
         let cmd = self.cmd.clone();
         let mailbox = self.session_mailbox.clone();
@@ -203,8 +226,7 @@ impl AgentSlot {
             let _ = session.kill();
         }
         self.session = None;
-        self.output_log.clear();
-        self.vt_parser = vt100::Parser::new(VT_ROWS, VT_COLS, VT_SCROLLBACK);
+        self.log_file = None;
         self.status = AgentStatus::Idle;
     }
 }
@@ -269,6 +291,26 @@ impl State {
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
+        // Bounds-check slot indices to prevent panics from malformed harness input.
+        let slot_idx = match &message {
+            Message::Launch(s)
+            | Message::SessionSpawned(s)
+            | Message::LaunchFailed(s)
+            | Message::Kill(s)
+            | Message::OutputDone(s)
+            | Message::InputChanged(s, _)
+            | Message::InputSubmitted(s)
+            | Message::ToggleView(s) => Some(*s),
+            Message::OutputChunk { slot, .. } => Some(*slot),
+            Message::SendInput(s, _) => Some(*s),
+            Message::SelectSlot(_) | Message::Quit => None,
+        };
+        if let Some(idx) = slot_idx {
+            if idx >= self.slots.len() {
+                return Task::none();
+            }
+        }
+
         let task = match message {
             Message::Launch(slot) => self.slots[slot].launch(),
             Message::SessionSpawned(slot) => self.slots[slot].session_spawned(),
@@ -295,14 +337,20 @@ impl State {
             }
             Message::InputSubmitted(slot) => {
                 let s = &mut self.slots[slot];
+                let input = std::mem::take(&mut s.input_text);
+                s.log_input(format!("{}\r", input).as_bytes());
                 if let Some(ref session) = s.session {
-                    let line = format!("{}\r", s.input_text);
-                    let _ = session.send(line.as_bytes());
+                    // Send text and Enter as separate writes so the child
+                    // process sees them as distinct events (Claude Code in
+                    // raw mode treats an atomic text+CR as a single burst
+                    // rather than "type then submit").
+                    let _ = session.send(input.as_bytes());
+                    let _ = session.send(b"\r");
                 }
-                s.input_text.clear();
                 Task::none()
             }
             Message::SendInput(slot, data) => {
+                self.slots[slot].log_input(data.as_bytes());
                 if let Some(ref session) = self.slots[slot].session {
                     let _ = session.send(data.as_bytes());
                 }
@@ -315,9 +363,16 @@ impl State {
                 Task::none()
             }
             Message::ToggleView(slot) => {
-                self.slots[slot].output_view = match self.slots[slot].output_view {
-                    OutputView::Filtered => OutputView::Raw,
-                    OutputView::Raw => OutputView::Filtered,
+                let s = &mut self.slots[slot];
+                s.output_view = match s.output_view {
+                    OutputView::Filtered => {
+                        s.load_raw_log();
+                        OutputView::Raw
+                    }
+                    OutputView::Raw => {
+                        s.raw_log_cache.clear();
+                        OutputView::Filtered
+                    }
                 };
                 Task::none()
             }
@@ -464,7 +519,7 @@ impl State {
 
         let output_content = match slot.output_view {
             OutputView::Filtered => slot.content_text(),
-            OutputView::Raw => slot.raw_text(),
+            OutputView::Raw => slot.raw_log_cache.clone(),
         };
 
         let output_area = scrollable(text(output_content).size(13))
