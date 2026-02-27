@@ -359,6 +359,7 @@ fn toggle_style(
 pub struct State {
     slots: Vec<AgentSlot>,
     active_slot: usize,
+    panel_open: bool,
     test_state: Arc<Mutex<crate::test_harness::TestState>>,
     terrain_handle: image::Handle,
     villager_handle: image::Handle,
@@ -372,6 +373,7 @@ impl State {
         Self {
             slots,
             active_slot: 0,
+            panel_open: false,
             test_state: Arc::new(Mutex::new(crate::test_harness::TestState::new())),
             terrain_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/terrain_desert.png").as_slice(),
@@ -466,7 +468,12 @@ impl State {
             }
             Message::SelectSlot(idx) => {
                 if idx < NUM_SLOTS {
-                    self.active_slot = idx;
+                    if self.panel_open && self.active_slot == idx {
+                        self.panel_open = false;
+                    } else {
+                        self.active_slot = idx;
+                        self.panel_open = true;
+                    }
                 }
                 Task::none()
             }
@@ -498,28 +505,30 @@ impl State {
 
     fn view(&self) -> Element<'_, Message> {
         let active = self.active_slot;
-        let slot = &self.slots[active];
 
-        let right_panel = column![
-            self.view_tab_bar(active, slot),
-            self.view_toolbar(active, slot),
-            self.view_output(slot),
-            self.view_input(active, slot),
-            rule::horizontal(RULE_THICKNESS),
-            self.view_bottom_bar(slot),
-        ]
-        .spacing(SPACING_NORMAL)
-        .width(Length::FillPortion(CHAT_PANEL_PORTION))
-        .height(Length::Fill);
+        let mut content = row![self.view_map_panel(active)]
+            .spacing(SPACING_NORMAL)
+            .width(Length::Fill)
+            .height(Length::Fill);
 
-        let content = row![
-            self.view_map_panel(active),
-            container(rule::vertical(RULE_THICKNESS)).height(Length::Fill),
-            right_panel,
-        ]
-        .spacing(SPACING_NORMAL)
-        .width(Length::Fill)
-        .height(Length::Fill);
+        if self.panel_open {
+            let slot = &self.slots[active];
+            let right_panel = column![
+                self.view_tab_bar(active, slot),
+                self.view_toolbar(active, slot),
+                self.view_output(slot),
+                self.view_input(active, slot),
+                rule::horizontal(RULE_THICKNESS),
+                self.view_bottom_bar(slot),
+            ]
+            .spacing(SPACING_NORMAL)
+            .width(Length::FillPortion(CHAT_PANEL_PORTION))
+            .height(Length::Fill);
+
+            content = content
+                .push(container(rule::vertical(RULE_THICKNESS)).height(Length::Fill))
+                .push(right_panel);
+        }
 
         column![
             text("Seshat Swarm").size(FONT_TITLE),
@@ -537,7 +546,7 @@ impl State {
         // Build unit portrait row at bottom of map panel.
         let mut portraits = row![].spacing(UNIT_PORTRAIT_SPACING);
         for s in &self.slots {
-            let is_active = s.id == active;
+            let is_active = self.panel_open && s.id == active;
             let border_width = if is_active {
                 UNIT_SELECTED_BORDER
             } else {
@@ -606,8 +615,14 @@ impl State {
         .width(Length::Fill)
         .height(Length::Fill);
 
+        let map_width = if self.panel_open {
+            Length::FillPortion(MAP_PANEL_PORTION)
+        } else {
+            Length::Fill
+        };
+
         container(map)
-            .width(Length::FillPortion(MAP_PANEL_PORTION))
+            .width(map_width)
             .height(Length::Fill)
             .into()
     }
