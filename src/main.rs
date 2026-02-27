@@ -3,6 +3,8 @@ mod session;
 #[cfg(feature = "gui")]
 mod test_harness;
 #[cfg(feature = "gui")]
+mod audio;
+#[cfg(feature = "gui")]
 mod ui;
 
 use clap::{Parser, Subcommand};
