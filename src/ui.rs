@@ -26,10 +26,12 @@ const SPACING_WIDE: f32 = 12.0;
 const MAP_PANEL_PORTION: u16 = 2;  // FillPortion(2) of 5 => ~40%
 const CHAT_PANEL_PORTION: u16 = 3; // FillPortion(3) of 5 => ~60%
 
-// Unit portrait layout.
-const UNIT_PORTRAIT_SIZE: f32 = 64.0;
-const UNIT_PORTRAIT_SPACING: f32 = 20.0;
-const UNIT_PORTRAIT_MARGIN: f32 = 40.0;
+// Unit isometric sprite layout.
+const UNIT_SPRITE_SIZE: f32 = 128.0;
+const UNIT_SPRITE_SPACING: f32 = 24.0;
+const UNIT_SHADOW_WIDTH: f32 = 96.0;
+const UNIT_SHADOW_HEIGHT: f32 = 32.0;
+const UNIT_SHADOW_OFFSET: f32 = 8.0;
 const UNIT_SELECTED_BORDER: f32 = 3.0;
 const UNIT_UNSELECTED_BORDER: f32 = 1.0;
 const FONT_UNIT_LABEL: f32 = 10.0;
@@ -365,7 +367,8 @@ pub struct State {
     panel_open: bool,
     test_state: Arc<Mutex<crate::test_harness::TestState>>,
     terrain_handle: image::Handle,
-    villager_handle: image::Handle,
+    villager_iso_handle: image::Handle,
+    shadow_handle: image::Handle,
     kill_handle: image::Handle,
     filtered_handle: image::Handle,
     raw_handle: image::Handle,
@@ -384,8 +387,11 @@ impl State {
             terrain_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/terrain_desert.png").as_slice(),
             ),
-            villager_handle: image::Handle::from_bytes(
-                include_bytes!("../assets/unit_villager.png").as_slice(),
+            villager_iso_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/unit_villager_iso.png").as_slice(),
+            ),
+            shadow_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/unit_shadow.png").as_slice(),
             ),
             kill_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/icon_kill.png").as_slice(),
@@ -570,8 +576,8 @@ impl State {
     }
 
     fn view_map_panel(&self, active: usize) -> Element<'_, Message> {
-        // Build unit portrait row at bottom of map panel.
-        let mut portraits = row![].spacing(UNIT_PORTRAIT_SPACING);
+        // Build isometric unit sprites positioned on terrain.
+        let mut units = row![].spacing(UNIT_SPRITE_SPACING);
         for s in &self.slots {
             let is_active = self.panel_open && s.id == active;
             let border_width = if is_active {
@@ -584,63 +590,81 @@ impl State {
                 AgentStatus::Pending => "...",
                 AgentStatus::Ready(_) => "ready",
             };
-            let portrait = button(
-                image(&self.villager_handle)
-                    .content_fit(ContentFit::Cover)
-                    .width(UNIT_PORTRAIT_SIZE)
-                    .height(UNIT_PORTRAIT_SIZE),
-            )
-            .style(move |theme: &iced::Theme, status| {
-                let palette = theme.extended_palette();
-                let border_color = if is_active {
-                    palette.primary.base.color
-                } else {
-                    palette.secondary.base.color
-                };
-                let mut style = iced::widget::button::Style {
-                    background: None,
-                    border: iced::Border {
-                        color: border_color,
-                        width: border_width,
-                        radius: BORDER_RADIUS.into(),
-                    },
-                    ..Default::default()
-                };
-                if matches!(status, iced::widget::button::Status::Hovered) {
-                    style.background = Some(iced::Background::Color(
-                        border_color.scale_alpha(HOVER_ALPHA),
-                    ));
-                }
-                style
-            })
-            .on_press(Message::SelectSlot(s.id));
 
-            let unit = column![portrait, text(status_label).size(FONT_UNIT_LABEL)]
+            // Shadow ellipse underneath the unit sprite.
+            let shadow = image(&self.shadow_handle)
+                .content_fit(ContentFit::Fill)
+                .width(UNIT_SHADOW_WIDTH)
+                .height(UNIT_SHADOW_HEIGHT);
+
+            // Isometric unit sprite.
+            let sprite = image(&self.villager_iso_handle)
+                .content_fit(ContentFit::Contain)
+                .width(UNIT_SPRITE_SIZE)
+                .height(UNIT_SPRITE_SIZE);
+
+            // Stack sprite over shadow: shadow at bottom, sprite above.
+            let unit_stack = stack![
+                // Shadow positioned at the bottom of the stack area.
+                container(shadow)
+                    .width(UNIT_SPRITE_SIZE)
+                    .height(UNIT_SPRITE_SIZE + UNIT_SHADOW_OFFSET)
+                    .align_x(iced::Alignment::Center)
+                    .align_y(iced::Alignment::End),
+                // Sprite fills the main area above the shadow.
+                container(sprite)
+                    .width(UNIT_SPRITE_SIZE)
+                    .height(UNIT_SPRITE_SIZE),
+            ]
+            .width(UNIT_SPRITE_SIZE)
+            .height(UNIT_SPRITE_SIZE + UNIT_SHADOW_OFFSET);
+
+            let unit_btn = button(unit_stack)
+                .style(move |theme: &iced::Theme, status| {
+                    let palette = theme.extended_palette();
+                    let border_color = if is_active {
+                        palette.primary.base.color
+                    } else {
+                        iced::Color::TRANSPARENT
+                    };
+                    let mut style = iced::widget::button::Style {
+                        background: None,
+                        border: iced::Border {
+                            color: border_color,
+                            width: border_width,
+                            radius: BORDER_RADIUS.into(),
+                        },
+                        ..Default::default()
+                    };
+                    if matches!(status, iced::widget::button::Status::Hovered) {
+                        style.background = Some(iced::Background::Color(
+                            palette.primary.base.color.scale_alpha(HOVER_ALPHA),
+                        ));
+                    }
+                    style
+                })
+                .on_press(Message::SelectSlot(s.id));
+
+            let unit = column![unit_btn, text(status_label).size(FONT_UNIT_LABEL)]
                 .align_x(iced::Alignment::Center);
-            portraits = portraits.push(unit);
+            units = units.push(unit);
         }
 
-        let portrait_bar = container(portraits)
+        let unit_layer = container(units)
             .width(Length::Fill)
+            .height(Length::Fill)
             .align_x(iced::Alignment::Center)
-            .padding(UNIT_PORTRAIT_MARGIN);
+            .align_y(iced::Alignment::Center);
 
-        // Layer portraits over terrain background.
+        // Layer units over terrain background.
         let terrain = image(&self.terrain_handle)
             .content_fit(ContentFit::Cover)
             .width(Length::Fill)
             .height(Length::Fill);
 
-        // stack! with terrain, then an overlay container holding portraits at bottom.
-        let map = stack![
-            terrain,
-            container(portrait_bar)
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .align_y(iced::Alignment::End),
-        ]
-        .width(Length::Fill)
-        .height(Length::Fill);
+        let map = stack![terrain, unit_layer]
+            .width(Length::Fill)
+            .height(Length::Fill);
 
         let map_width = if self.panel_open {
             Length::FillPortion(MAP_PANEL_PORTION)

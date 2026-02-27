@@ -16,6 +16,12 @@ amount of context, you should mention this to the user and ensure they're aware
 of it. When you are investigating multiple possibilities, you should use
 sub-agents if it is feasible.
 
+**Always delegate search tasks to sub-agents.** Any task where:
+- The target is simple to verify (a URL, file path, config value, API endpoint)
+- The search path is not overly complicated
+…should be handed to a sub-agent immediately rather than consuming main context
+with trial-and-error searches. This is a common pattern that eats context fast.
+
 ## One-off scripts
 If something only needs to be done once, you can write a one-off script for it
 or use command-line tools. If something regularly needs to be done as part of
