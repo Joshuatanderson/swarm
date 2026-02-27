@@ -1,6 +1,6 @@
 use iced::{
-    widget::{button, column, container, row, rule, scrollable, text, text_input},
-    Element, Length, Task,
+    widget::{button, column, container, image, row, rule, scrollable, stack, text, text_input},
+    ContentFit, Element, Length, Task,
 };
 use std::io::Write;
 use std::sync::{Arc, Mutex};
@@ -22,7 +22,17 @@ const FONT_TINY: f32 = 11.0;
 const SPACING_TIGHT: f32 = 4.0;
 const SPACING_NORMAL: f32 = 8.0;
 const SPACING_WIDE: f32 = 12.0;
-const SIDEBAR_WIDTH: f32 = 140.0;
+// Map panel layout (proportional).
+const MAP_PANEL_PORTION: u16 = 2;  // FillPortion(2) of 5 => ~40%
+const CHAT_PANEL_PORTION: u16 = 3; // FillPortion(3) of 5 => ~60%
+
+// Unit portrait layout.
+const UNIT_PORTRAIT_SIZE: f32 = 64.0;
+const UNIT_PORTRAIT_SPACING: f32 = 20.0;
+const UNIT_PORTRAIT_MARGIN: f32 = 40.0;
+const UNIT_SELECTED_BORDER: f32 = 3.0;
+const UNIT_UNSELECTED_BORDER: f32 = 1.0;
+const FONT_UNIT_LABEL: f32 = 10.0;
 const GLOBAL_PADDING: f32 = 16.0;
 const RULE_THICKNESS: f32 = 1.0;
 
@@ -78,7 +88,6 @@ pub enum OutputView {
 
 pub struct AgentSlot {
     id: usize,
-    label: String,
     cmd: Vec<String>,
     status: AgentStatus,
     session: Option<crate::session::SessionHandle>,
@@ -95,7 +104,6 @@ impl AgentSlot {
     fn new(id: usize, cmd: Vec<String>) -> Self {
         Self {
             id,
-            label: format!("Agent {}", id + 1),
             cmd,
             status: AgentStatus::Idle,
             session: None,
@@ -352,6 +360,8 @@ pub struct State {
     slots: Vec<AgentSlot>,
     active_slot: usize,
     test_state: Arc<Mutex<crate::test_harness::TestState>>,
+    terrain_handle: image::Handle,
+    villager_handle: image::Handle,
 }
 
 impl State {
@@ -363,6 +373,12 @@ impl State {
             slots,
             active_slot: 0,
             test_state: Arc::new(Mutex::new(crate::test_harness::TestState::new())),
+            terrain_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/terrain_desert.png").as_slice(),
+            ),
+            villager_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/unit_villager.png").as_slice(),
+            ),
         }
     }
 
@@ -493,11 +509,11 @@ impl State {
             self.view_bottom_bar(slot),
         ]
         .spacing(SPACING_NORMAL)
-        .width(Length::Fill)
+        .width(Length::FillPortion(CHAT_PANEL_PORTION))
         .height(Length::Fill);
 
         let content = row![
-            self.view_sidebar(active),
+            self.view_map_panel(active),
             container(rule::vertical(RULE_THICKNESS)).height(Length::Fill),
             right_panel,
         ]
@@ -517,26 +533,83 @@ impl State {
         .into()
     }
 
-    fn view_sidebar(&self, active: usize) -> Element<'_, Message> {
-        let mut slot_list = column![].spacing(SPACING_TIGHT).width(SIDEBAR_WIDTH);
+    fn view_map_panel(&self, active: usize) -> Element<'_, Message> {
+        // Build unit portrait row at bottom of map panel.
+        let mut portraits = row![].spacing(UNIT_PORTRAIT_SPACING);
         for s in &self.slots {
-            let label = format!(
-                "{} [{}]",
-                s.label,
-                match &s.status {
-                    AgentStatus::Idle => "idle",
-                    AgentStatus::Pending => "pending",
-                    AgentStatus::Ready(_) => "ready",
-                }
-            );
             let is_active = s.id == active;
-            let btn = button(text(label).size(FONT_BODY))
-                .width(Length::Fill)
-                .style(move |theme, status| toggle_style(is_active, theme, status))
-                .on_press(Message::SelectSlot(s.id));
-            slot_list = slot_list.push(btn);
+            let border_width = if is_active {
+                UNIT_SELECTED_BORDER
+            } else {
+                UNIT_UNSELECTED_BORDER
+            };
+            let status_label = match &s.status {
+                AgentStatus::Idle => "idle",
+                AgentStatus::Pending => "...",
+                AgentStatus::Ready(_) => "ready",
+            };
+            let portrait = button(
+                image(&self.villager_handle)
+                    .content_fit(ContentFit::Cover)
+                    .width(UNIT_PORTRAIT_SIZE)
+                    .height(UNIT_PORTRAIT_SIZE),
+            )
+            .style(move |theme: &iced::Theme, status| {
+                let palette = theme.extended_palette();
+                let border_color = if is_active {
+                    palette.primary.base.color
+                } else {
+                    palette.secondary.base.color
+                };
+                let mut style = iced::widget::button::Style {
+                    background: None,
+                    border: iced::Border {
+                        color: border_color,
+                        width: border_width,
+                        radius: BORDER_RADIUS.into(),
+                    },
+                    ..Default::default()
+                };
+                if matches!(status, iced::widget::button::Status::Hovered) {
+                    style.background = Some(iced::Background::Color(
+                        border_color.scale_alpha(HOVER_ALPHA),
+                    ));
+                }
+                style
+            })
+            .on_press(Message::SelectSlot(s.id));
+
+            let unit = column![portrait, text(status_label).size(FONT_UNIT_LABEL)]
+                .align_x(iced::Alignment::Center);
+            portraits = portraits.push(unit);
         }
-        slot_list.into()
+
+        let portrait_bar = container(portraits)
+            .width(Length::Fill)
+            .align_x(iced::Alignment::Center)
+            .padding(UNIT_PORTRAIT_MARGIN);
+
+        // Layer portraits over terrain background.
+        let terrain = image(&self.terrain_handle)
+            .content_fit(ContentFit::Cover)
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        // stack! with terrain, then an overlay container holding portraits at bottom.
+        let map = stack![
+            terrain,
+            container(portrait_bar)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .align_y(iced::Alignment::End),
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        container(map)
+            .width(Length::FillPortion(MAP_PANEL_PORTION))
+            .height(Length::Fill)
+            .into()
     }
 
     fn view_toolbar(&self, active: usize, slot: &AgentSlot) -> Element<'_, Message> {
