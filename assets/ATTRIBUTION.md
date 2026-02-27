@@ -7,7 +7,7 @@ real-time strategy game by Wildfire Games.
 
 | File | Original path | Description |
 |------|--------------|-------------|
-| `terrain_desert.png` | `art/textures/terrain/types/sahara/sand_01.png` | Desert sand terrain |
+| `terrain_dirt.jpg` | `art/textures/terrain/types/temp_dirt_a.png` | Dirt/earth terrain texture (blended with grass) |
 | `unit_villager.png` | `art/textures/ui/session/portraits/units/ptol/support_female_citizen.png` | Ptolemaic female citizen portrait |
 | `emblem_ptolemies.png` | `art/textures/ui/session/portraits/emblems/emblem_ptolemies.png` | Ptolemaic civilization emblem (window icon) |
 | `icon.icns` | Derived from `emblem_ptolemies.png` | macOS app icon (generated via `iconutil`) |

@@ -16,7 +16,7 @@ clap         = { version = "4", features = ["derive"] }
 portable-pty = "0.9"
 libc         = "0.2"
 anyhow       = "1"
-iced         = { version = "0.14", optional = true, features = ["image"] }
+iced         = { version = "0.14", optional = true, features = ["image", "tokio"] }
 futures      = { version = "0.3",  optional = true }
 vt100        = { version = "0.16", optional = true }
 serde        = { version = "1", features = ["derive"], optional = true }

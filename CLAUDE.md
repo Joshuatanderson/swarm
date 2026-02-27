@@ -118,3 +118,22 @@ set. If you change the launch sequence in any one of these, update the others:
   storage backends. The local clone is from Gitea, not GitHub.
 - Asset root: `binaries/data/mods/public/`
 - License: CC-BY-SA 3.0
+
+# Isometric lighting standard
+RTS genre convention — light from upper-left, shadows to lower-right.
+All sprites and shadows are rendered via `scripts/render_iso_sprite.py`.
+
+| Constant | Value | Rationale |
+|----------|-------|-----------|
+| `CAMERA_ROT_X_DEG` | 60.0 | Classic isometric pitch |
+| `CAMERA_ROT_Z_DEG` | 45.0 | Classic isometric yaw |
+| `LIGHT_ROT_X_DEG` | 45.0 | 45° elevation — shadow length ≈ unit height (genre standard) |
+| `LIGHT_ROT_Z_DEG` | 0.0 | Casts shadows to lower-right in our camera setup (empirically verified) |
+| `LIGHT_ENERGY` | 3.0 | Sun lamp intensity |
+| `AMBIENT_COLOR` | (0.31, 0.37, 0.52) | Cool fill from 0 A.D.'s `LightEnv.cpp` default |
+| `AMBIENT_STRENGTH` | 1.0 | Fills shadow-facing sides so figures stay visible |
+| `SHADOW_RENDER_SAMPLES` | 32 | Cycles shadow catcher — clean output in <1s |
+
+Shadow pass uses Cycles shadow catcher (ground plane at mesh min-Z,
+mesh hidden from camera but still casting shadows). Sprite pass uses
+EEVEE. Both share the same camera framing so output is pixel-aligned.
