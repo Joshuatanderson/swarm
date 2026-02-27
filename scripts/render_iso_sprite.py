@@ -1,17 +1,21 @@
 """Render a COLLADA mesh + texture as an isometric transparent PNG sprite.
 
-Usage (fallback mode — raw .dae + texture):
+Usage (body only):
     blender --background --python render_iso_sprite.py -- \
-        --mesh ../models/f_dress.dae \
-        --texture ../models/dress_female_01.png \
-        --output ../assets/unit_villager_iso.png \
-        --size 256
+        --mesh models/f_dress.dae \
+        --texture models/dress_female_01.png \
+        --output assets/unit_villager_iso.png
 
-Usage (actor mode — 0 A.D. actor XML, requires Pyrogenesis addon):
+Usage (body + head prop):
     blender --background --python render_iso_sprite.py -- \
-        --actor ../models/ptol_female_citizen.xml \
-        --output ../assets/unit_villager_iso.png \
-        --size 256
+        --mesh models/f_dress.dae \
+        --texture models/dress_female_01.png \
+        --prop prop-head:models/head_ptol_female.dae:models/maur_fem_a.dds \
+        --output assets/unit_villager_iso.png
+
+The --prop flag takes BONE:MESH:TEXTURE and snaps the prop mesh to the
+named bone's position in the body armature.  Multiple --prop flags are
+allowed.
 
 The script sets up an orthographic camera at a classic isometric angle
 (RotX ≈ 60°, RotZ = 45°) and renders to a transparent PNG.
@@ -52,7 +56,9 @@ def parse_args():
     argv = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
     parser = argparse.ArgumentParser(description="Render isometric sprite from COLLADA mesh")
     parser.add_argument("--mesh", help="Path to .dae mesh file (fallback mode)")
-    parser.add_argument("--texture", help="Path to base texture PNG (fallback mode)")
+    parser.add_argument("--texture", help="Path to base texture PNG/DDS (fallback mode)")
+    parser.add_argument("--prop", action="append", default=[],
+                        help="BONE:MESH:TEXTURE — attach prop mesh at armature bone")
     parser.add_argument("--actor", help="Path to 0 A.D. actor XML (actor mode, needs addon)")
     parser.add_argument("--output", required=True, help="Output PNG path")
     parser.add_argument("--size", type=int, default=DEFAULT_SIZE, help="Render size in pixels (square)")
@@ -166,6 +172,57 @@ def apply_texture(objects, texture_path):
         links.new(tex_node.outputs["Color"], bsdf.inputs["Base Color"])
 
 
+def attach_prop(armature_objects, bone_name, mesh_path, texture_path):
+    """Import a prop mesh and position it at the named bone in the armature.
+
+    Returns the list of newly imported objects so they can be included in
+    bounding-box calculations.
+    """
+    import bpy
+    import mathutils
+
+    # Find the armature from the body import.
+    arm_obj = None
+    for obj in armature_objects:
+        if obj.type == "ARMATURE":
+            arm_obj = obj
+            break
+    if arm_obj is None:
+        print(f"WARNING: No armature found, cannot attach prop to bone '{bone_name}'")
+        return []
+
+    # Get bone world-space position.
+    bone = arm_obj.data.bones.get(bone_name)
+    if bone is None:
+        print(f"WARNING: Bone '{bone_name}' not found in armature")
+        print(f"  Available bones: {[b.name for b in arm_obj.data.bones]}")
+        return []
+
+    bone_world_pos = arm_obj.matrix_world @ bone.head_local
+
+    # Import the prop mesh.
+    prop_objects = import_collada(mesh_path)
+    if not prop_objects:
+        print(f"WARNING: No objects imported from {mesh_path}")
+        return []
+
+    # Apply texture to prop meshes.
+    if texture_path:
+        apply_texture(prop_objects, texture_path)
+
+    # Position prop at the bone and fix scale.
+    # 0 A.D. prop meshes are often exported with a 0.01 scale factor baked
+    # into the object transform.  We reset scale to 1.0 so the raw vertex
+    # coordinates (which are in the same unit system as the body) are used
+    # directly.
+    for obj in prop_objects:
+        if obj.type in ("MESH", "ARMATURE"):
+            obj.scale = (1.0, 1.0, 1.0)
+            obj.location = bone_world_pos
+
+    return prop_objects
+
+
 def center_and_fit(objects, cam_obj):
     """Point the camera at the mesh center and adjust ortho scale to fit.
 
@@ -251,7 +308,18 @@ def main():
     if args.texture:
         apply_texture(objects, args.texture)
 
-    center_and_fit(objects, cam)
+    # Attach prop meshes to armature bones.
+    all_objects = list(objects)
+    for prop_spec in args.prop:
+        parts = prop_spec.split(":")
+        if len(parts) != 3:
+            print(f"ERROR: --prop requires BONE:MESH:TEXTURE, got: {prop_spec}")
+            sys.exit(1)
+        bone_name, prop_mesh, prop_tex = parts
+        prop_objs = attach_prop(objects, bone_name, prop_mesh, prop_tex)
+        all_objects.extend(prop_objs)
+
+    center_and_fit(all_objects, cam)
     render(args.output)
 
 
