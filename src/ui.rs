@@ -1243,4 +1243,86 @@ mod tests {
         let _ = state.update(Message::SendInput(0, "hello\r".into()));
         assert_eq!(state.slots[0].status, AgentStatus::Idle);
     }
+
+    // ── Keyboard feature tests ──────────────────────────────────────────
+
+    #[test]
+    fn switch_slot_wraps_backward_from_zero() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Mark both slots Ready to prevent auto-launch side effects.
+        state.slots[0].status = AgentStatus::Ready(1);
+        state.slots[1].status = AgentStatus::Ready(2);
+        // Start at slot 0. SwitchSlot(-1) computes new_idx = NUM_SLOTS - 1 via
+        // rem_euclid and returns Task::done(SelectSlot(new_idx)) without mutating
+        // state. Drive the resulting SelectSlot manually, as Iced's executor would.
+        let _ = state.update(Message::SwitchSlot(-1));
+        let _ = state.update(Message::SelectSlot(NUM_SLOTS - 1));
+        assert_eq!(state.active_slot, NUM_SLOTS - 1);
+        assert!(state.panel_open, "panel should open after wrap-around selection");
+    }
+
+    #[test]
+    fn switch_slot_wraps_forward_from_last() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Mark both slots Ready to prevent auto-launch side effects.
+        state.slots[0].status = AgentStatus::Ready(1);
+        state.slots[1].status = AgentStatus::Ready(2);
+        // Place active_slot at the last slot; SwitchSlot(1) wraps to 0.
+        state.active_slot = NUM_SLOTS - 1;
+        let _ = state.update(Message::SwitchSlot(1));
+        let _ = state.update(Message::SelectSlot(0));
+        assert_eq!(state.active_slot, 0);
+        assert!(state.panel_open, "panel should open after forward wrap-around");
+    }
+
+    #[test]
+    fn select_slot_toggle_closes_panel() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Mark slot 0 Ready to avoid auto-launch.
+        state.slots[0].status = AgentStatus::Ready(1);
+        // Open the panel on slot 0.
+        state.panel_open = true;
+        state.active_slot = 0;
+        // SelectSlot on the already-active open slot should close the panel.
+        let _ = state.update(Message::SelectSlot(0));
+        assert!(!state.panel_open, "panel should be closed after toggle-select on active slot");
+    }
+
+    #[test]
+    fn close_panel_is_idempotent() {
+        let mut state = State::new(vec!["echo".into()]);
+        // panel_open is false at construction — ClosePanel should be a safe no-op.
+        assert!(!state.panel_open);
+        let _ = state.update(Message::ClosePanel);
+        assert!(!state.panel_open, "ClosePanel on already-closed panel should leave state unchanged");
+    }
+
+    #[test]
+    fn select_any_slot_opens_when_panel_closed() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Mark slot 0 Ready to avoid auto-launch.
+        state.slots[0].status = AgentStatus::Ready(1);
+        state.panel_open = false;
+        state.active_slot = 0;
+        // SelectAnySlot returns Task::done(SelectSlot(active_slot)) when the panel
+        // is closed. Drive the resulting SelectSlot manually.
+        let _ = state.update(Message::SelectAnySlot);
+        let _ = state.update(Message::SelectSlot(0));
+        assert!(state.panel_open, "panel should be open after SelectAnySlot when previously closed");
+        assert_eq!(state.active_slot, 0, "active_slot should remain unchanged");
+    }
+
+    #[test]
+    fn select_any_slot_is_noop_when_panel_open() {
+        let mut state = State::new(vec!["echo".into()]);
+        // Mark slot 1 Ready so selecting it does not trigger auto-launch.
+        state.slots[1].status = AgentStatus::Ready(2);
+        // Open the panel on slot 1.
+        state.panel_open = true;
+        state.active_slot = 1;
+        // SelectAnySlot when panel is already open should return Task::none().
+        let _ = state.update(Message::SelectAnySlot);
+        assert!(state.panel_open, "panel should remain open");
+        assert_eq!(state.active_slot, 1, "active_slot should be unchanged");
+    }
 }
