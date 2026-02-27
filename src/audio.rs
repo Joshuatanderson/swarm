@@ -150,36 +150,59 @@ static UI_SOUNDS: [&[u8]; 2] = [
 
 // ── AudioEngine ─────────────────────────────────────────────────────────────
 
+/// Lazy audio engine: defers CoreAudio initialization until the first sound
+/// plays, so window creation is not blocked.
 pub struct AudioEngine {
+    inner: Option<AudioInner>,
+    init_attempted: bool,
+}
+
+struct AudioInner {
     _stream: OutputStream,
     stream_handle: OutputStreamHandle,
 }
 
 impl AudioEngine {
-    pub fn new() -> Option<Self> {
-        let (stream, handle) = OutputStream::try_default().ok()?;
-        Some(Self {
-            _stream: stream,
-            stream_handle: handle,
-        })
+    pub fn new() -> Self {
+        Self {
+            inner: None,
+            init_attempted: false,
+        }
     }
 
-    pub fn play(&self, category: SoundCategory) {
+    fn ensure_init(&mut self) {
+        if self.init_attempted {
+            return;
+        }
+        self.init_attempted = true;
+        if let Ok((stream, handle)) = OutputStream::try_default() {
+            self.inner = Some(AudioInner {
+                _stream: stream,
+                stream_handle: handle,
+            });
+        }
+    }
+
+    pub fn play(&mut self, category: SoundCategory) {
         let sounds = category.sounds();
         self.play_from(sounds);
     }
 
-    pub fn play_gendered(&self, category: SoundCategory, gender: Gender) {
+    pub fn play_gendered(&mut self, category: SoundCategory, gender: Gender) {
         let sounds = category.gendered_sounds(gender);
         self.play_from(sounds);
     }
 
-    fn play_from(&self, sounds: &[&'static [u8]]) {
+    fn play_from(&mut self, sounds: &[&'static [u8]]) {
+        self.ensure_init();
+        let Some(ref inner) = self.inner else {
+            return;
+        };
         let index = rand::rng().random_range(0..sounds.len());
         let data = sounds[index];
         let cursor = Cursor::new(data);
         if let Ok(source) = Decoder::new(cursor) {
-            if let Ok(sink) = Sink::try_new(&self.stream_handle) {
+            if let Ok(sink) = Sink::try_new(&inner.stream_handle) {
                 sink.append(source);
                 sink.detach();
             }
