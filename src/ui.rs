@@ -580,6 +580,16 @@ impl State {
                 modifiers,
                 ..
             } if c.as_ref() == "l" && modifiers.is_empty() => Message::SelectAnySlot,
+            // Escape or Cmd+. → close panel.
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Named(keyboard::key::Named::Escape),
+                ..
+            } => Message::ClosePanel,
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(c),
+                modifiers,
+                ..
+            } if c.as_ref() == "." && modifiers.command() => Message::ClosePanel,
             _ => Message::KeyboardIgnored,
         })
     }
