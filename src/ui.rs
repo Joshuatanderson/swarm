@@ -1582,6 +1582,31 @@ mod tests {
         assert_eq!(state.slots[0].status, AgentStatus::Idle);
     }
 
+    #[test]
+    fn detect_permission_mode_parses_status_text() {
+        assert_eq!(
+            detect_permission_mode("▶▶ plan mode on (shift+tab to change)\n1234 tokens"),
+            Some(PermissionMode::Plan),
+        );
+        assert_eq!(
+            detect_permission_mode("▶▶ accept edits on (shift+tab)\n5678 tokens"),
+            Some(PermissionMode::AcceptEdits),
+        );
+        assert_eq!(
+            detect_permission_mode("▶▶ bypass permissions on (shift+tab)\n9999 tokens"),
+            Some(PermissionMode::BypassPermissions),
+        );
+        // Default mode (no indicator) → None.
+        assert_eq!(detect_permission_mode("1234 tokens"), None);
+    }
+
+    #[test]
+    fn filter_mode_line_strips_only_mode_line() {
+        let status = "▶▶ plan mode on (shift+tab to change)\n1234 tokens";
+        let filtered = filter_mode_line(status);
+        assert_eq!(filtered.trim(), "1234 tokens");
+    }
+
     // ── Keyboard feature tests ──────────────────────────────────────────
 
     #[test]
