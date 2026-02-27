@@ -29,11 +29,12 @@ const MAP_PANEL_PORTION: u16 = 2;  // FillPortion(2) of 5 => ~40%
 const CHAT_PANEL_PORTION: u16 = 3; // FillPortion(3) of 5 => ~60%
 
 // Unit isometric sprite layout.
-const UNIT_SPRITE_SIZE: f32 = 128.0;
-const UNIT_SPRITE_SPACING: f32 = 24.0;
+const UNIT_SPRITE_SIZE: f32 = 55.0;          // ~1/3 of original, +30%
+const UNIT_SPRITE_SPACING: f32 = 10.0;       // tighter spacing for smaller units
+const BUILDING_SPRITE_SIZE: f32 = 154.0;     // ~1.2× original unit size
+const BUILDING_UNIT_GAP: f32 = 4.0;          // gap between building and unit row
 const UNIT_SELECTED_BORDER: f32 = 3.0;
 const UNIT_UNSELECTED_BORDER: f32 = 1.0;
-const FONT_UNIT_LABEL: f32 = 10.0;
 const KILL_ICON_SIZE: f32 = 24.0;
 const TAB_ICON_SIZE: f32 = 16.0;
 const GLOBAL_PADDING: f32 = 16.0;
@@ -669,6 +670,8 @@ pub struct State {
     villager_male_iso_handle: image::Handle,
     shadow_female_handle: image::Handle,
     shadow_male_handle: image::Handle,
+    civic_centre_handle: image::Handle,
+    civic_centre_shadow_handle: image::Handle,
     kill_handle: image::Handle,
     filtered_handle: image::Handle,
     raw_handle: image::Handle,
@@ -691,9 +694,7 @@ impl State {
             active_slot: 0,
             panel_open: false,
             test_state: Arc::new(Mutex::new(crate::test_harness::TestState::new())),
-            terrain_handle: image::Handle::from_bytes(
-                include_bytes!("../assets/terrain_desert.jpg").as_slice(),
-            ),
+            terrain_handle: crate::terrain::generate(),
             villager_portrait_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_villager.png").as_slice(),
             ),
@@ -708,6 +709,12 @@ impl State {
             ),
             shadow_male_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_villager_male_shadow.png").as_slice(),
+            ),
+            civic_centre_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/building_civic_centre.png").as_slice(),
+            ),
+            civic_centre_shadow_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/building_civic_centre_shadow.png").as_slice(),
             ),
             kill_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/icon_kill.png").as_slice(),
@@ -1103,7 +1110,20 @@ impl State {
     }
 
     fn view_map_panel(&self, active: usize) -> Element<'_, Message> {
-        // Build isometric unit sprites positioned on terrain.
+        // ── Civic centre (building) ─────────────────────────────────────
+        let building_shadow = image(&self.civic_centre_shadow_handle)
+            .content_fit(ContentFit::Contain)
+            .width(BUILDING_SPRITE_SIZE)
+            .height(BUILDING_SPRITE_SIZE);
+        let building_sprite = image(&self.civic_centre_handle)
+            .content_fit(ContentFit::Contain)
+            .width(BUILDING_SPRITE_SIZE)
+            .height(BUILDING_SPRITE_SIZE);
+        let building = stack![building_shadow, building_sprite]
+            .width(BUILDING_SPRITE_SIZE)
+            .height(BUILDING_SPRITE_SIZE);
+
+        // ── Unit sprites (clustered below building) ─────────────────────
         let mut units = row![].spacing(UNIT_SPRITE_SPACING);
         for s in &self.slots {
             let is_active = self.panel_open && s.id == active;
@@ -1112,12 +1132,6 @@ impl State {
             } else {
                 UNIT_UNSELECTED_BORDER
             };
-            let status_label = match &s.status {
-                AgentStatus::Idle => "idle",
-                AgentStatus::Pending => "...",
-                AgentStatus::Ready(_) => "ready",
-            };
-
             // Directional shadow (per-gender, pixel-aligned with sprite).
             let shadow_handle = match s.gender {
                 crate::audio::Gender::Male => &self.shadow_male_handle,
@@ -1169,24 +1183,27 @@ impl State {
                 })
                 .on_press(Message::SelectSlot(s.id));
 
-            let unit = column![unit_btn, text(status_label).size(FONT_UNIT_LABEL)]
-                .align_x(iced::Alignment::Center);
-            units = units.push(unit);
+            units = units.push(unit_btn);
         }
 
-        let unit_layer = container(units)
+        // Building centered, units clustered below.
+        let settlement = column![building, units]
+            .spacing(BUILDING_UNIT_GAP)
+            .align_x(iced::Alignment::Center);
+
+        let content_layer = container(settlement)
             .width(Length::Fill)
             .height(Length::Fill)
             .align_x(iced::Alignment::Center)
             .align_y(iced::Alignment::Center);
 
-        // Layer units over terrain background.
+        // Layer over terrain background.
         let terrain = image(&self.terrain_handle)
             .content_fit(ContentFit::Cover)
             .width(Length::Fill)
             .height(Length::Fill);
 
-        let map = stack![terrain, unit_layer]
+        let map = stack![terrain, content_layer]
             .width(Length::Fill)
             .height(Length::Fill);
 
