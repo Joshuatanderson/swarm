@@ -29,9 +29,7 @@ const MAP_PANEL_PORTION: u16 = 2;  // FillPortion(2) of 5 => ~40%
 const CHAT_PANEL_PORTION: u16 = 3; // FillPortion(3) of 5 => ~60%
 
 // Unit isometric sprite layout.
-const UNIT_SPRITE_SIZE_SONNET: f32 = 55.0;   // Sonnet (villager) — medium
-const UNIT_SPRITE_SIZE_HAIKU: f32 = 40.0;    // Haiku (sheep) — small
-const UNIT_SPRITE_SIZE_OPUS: f32 = 75.0;     // Opus (war elephant) — large
+const UNIT_SPRITE_SIZE_SONNET: f32 = 55.0;   // Sonnet (villager)
 const UNIT_SPRITE_SPACING: f32 = 10.0;       // tighter spacing for smaller units
 const BUILDING_SPRITE_SIZE: f32 = 154.0;     // ~1.2× original unit size
 const BUILDING_UNIT_GAP: f32 = 4.0;          // gap between building and unit row
@@ -134,42 +132,32 @@ pub enum OutputView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum ModelTier {
-    Haiku,
     #[default]
     Sonnet,
-    Opus,
 }
 
 impl ModelTier {
     pub fn model_flag(self) -> &'static str {
         match self {
-            Self::Haiku => "claude-haiku-4-5-20251001",
             Self::Sonnet => "claude-sonnet-4-6",
-            Self::Opus => "claude-opus-4-6",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Haiku => "Haiku",
             Self::Sonnet => "Sonnet",
-            Self::Opus => "Opus",
         }
     }
 
     pub fn unit_name(self) -> &'static str {
         match self {
-            Self::Haiku => "Sheep",
             Self::Sonnet => "Villager",
-            Self::Opus => "Elephant",
         }
     }
 
     pub fn sprite_size(self) -> f32 {
         match self {
-            Self::Haiku => UNIT_SPRITE_SIZE_HAIKU,
             Self::Sonnet => UNIT_SPRITE_SIZE_SONNET,
-            Self::Opus => UNIT_SPRITE_SIZE_OPUS,
         }
     }
 }
@@ -729,10 +717,6 @@ pub struct State {
     villager_male_iso_handle: image::Handle,
     shadow_female_handle: image::Handle,
     shadow_male_handle: image::Handle,
-    sheep_iso_handle: image::Handle,
-    sheep_shadow_handle: image::Handle,
-    elephant_iso_handle: image::Handle,
-    elephant_shadow_handle: image::Handle,
     civic_centre_handle: image::Handle,
     civic_centre_shadow_handle: image::Handle,
     kill_handle: image::Handle,
@@ -774,18 +758,6 @@ impl State {
             shadow_male_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_villager_male_shadow.png").as_slice(),
             ),
-            sheep_iso_handle: image::Handle::from_bytes(
-                include_bytes!("../assets/unit_sheep_iso.png").as_slice(),
-            ),
-            sheep_shadow_handle: image::Handle::from_bytes(
-                include_bytes!("../assets/unit_sheep_shadow.png").as_slice(),
-            ),
-            elephant_iso_handle: image::Handle::from_bytes(
-                include_bytes!("../assets/unit_elephant_iso.png").as_slice(),
-            ),
-            elephant_shadow_handle: image::Handle::from_bytes(
-                include_bytes!("../assets/unit_elephant_shadow.png").as_slice(),
-            ),
             civic_centre_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/building_civic_centre.png").as_slice(),
             ),
@@ -821,17 +793,13 @@ impl State {
 
     /// Return (iso_handle, shadow_handle) for the given slot based on its tier and gender.
     fn sprite_handles_for(&self, slot: &AgentSlot) -> (&image::Handle, &image::Handle) {
-        match slot.model_tier {
-            ModelTier::Haiku => (&self.sheep_iso_handle, &self.sheep_shadow_handle),
-            ModelTier::Sonnet => match slot.gender {
-                crate::audio::Gender::Male => {
-                    (&self.villager_male_iso_handle, &self.shadow_male_handle)
-                }
-                crate::audio::Gender::Female => {
-                    (&self.villager_iso_handle, &self.shadow_female_handle)
-                }
-            },
-            ModelTier::Opus => (&self.elephant_iso_handle, &self.elephant_shadow_handle),
+        match slot.gender {
+            crate::audio::Gender::Male => {
+                (&self.villager_male_iso_handle, &self.shadow_male_handle)
+            }
+            crate::audio::Gender::Female => {
+                (&self.villager_iso_handle, &self.shadow_female_handle)
+            }
         }
     }
 
@@ -1439,17 +1407,11 @@ impl State {
     fn view_production_panel(&self) -> Element<'_, Message> {
         let title = text("Town Centre").size(FONT_TITLE);
 
-        let tiers = [ModelTier::Haiku, ModelTier::Sonnet, ModelTier::Opus];
+        let tiers = [ModelTier::Sonnet];
         let mut rows_col = column![].spacing(SPACING_WIDE);
 
         for &tier in &tiers {
-            let (iso_handle, _shadow_handle) = match tier {
-                ModelTier::Haiku => (&self.sheep_iso_handle, &self.sheep_shadow_handle),
-                ModelTier::Sonnet => (&self.villager_iso_handle, &self.shadow_female_handle),
-                ModelTier::Opus => (&self.elephant_iso_handle, &self.elephant_shadow_handle),
-            };
-
-            let icon = image(iso_handle)
+            let icon = image(&self.villager_iso_handle)
                 .content_fit(ContentFit::Contain)
                 .width(PRODUCTION_ICON_SIZE)
                 .height(PRODUCTION_ICON_SIZE);
@@ -2381,18 +2343,18 @@ mod tests {
     fn train_unit_creates_new_slot() {
         let mut state = State::new(vec!["echo".into()]);
         let initial_len = state.slots.len();
-        let _ = state.update(Message::TrainUnit(ModelTier::Opus));
+        let _ = state.update(Message::TrainUnit(ModelTier::Sonnet));
         assert_eq!(state.slots.len(), initial_len + 1);
-        assert_eq!(state.slots.last().unwrap().model_tier, ModelTier::Opus);
+        assert_eq!(state.slots.last().unwrap().model_tier, ModelTier::Sonnet);
     }
 
     #[test]
     fn train_unit_auto_launches() {
         let mut state = State::new(vec!["echo".into()]);
-        let _ = state.update(Message::TrainUnit(ModelTier::Haiku));
+        let _ = state.update(Message::TrainUnit(ModelTier::Sonnet));
         let new_idx = state.slots.len() - 1;
         assert_eq!(state.slots[new_idx].status, AgentStatus::Pending);
-        assert_eq!(state.slots[new_idx].model_tier, ModelTier::Haiku);
+        assert_eq!(state.slots[new_idx].model_tier, ModelTier::Sonnet);
     }
 
     #[test]
@@ -2400,7 +2362,7 @@ mod tests {
         let mut state = State::new(vec!["echo".into()]);
         let initial_len = state.slots.len();
         // Add a slot and keep it idle (manually reset from Pending).
-        let _ = state.update(Message::TrainUnit(ModelTier::Opus));
+        let _ = state.update(Message::TrainUnit(ModelTier::Sonnet));
         state.slots.last_mut().unwrap().status = AgentStatus::Idle;
         assert_eq!(state.slots.len(), initial_len + 1);
 
@@ -2435,7 +2397,7 @@ mod tests {
     fn switch_slot_wraps_dynamic() {
         let mut state = State::new(vec!["echo".into()]);
         // Add a third slot.
-        let _ = state.update(Message::TrainUnit(ModelTier::Haiku));
+        let _ = state.update(Message::TrainUnit(ModelTier::Sonnet));
         state.slots.last_mut().unwrap().status = AgentStatus::Ready(3);
         // Mark existing slots Ready too.
         state.slots[0].status = AgentStatus::Ready(1);
@@ -2452,9 +2414,9 @@ mod tests {
     fn remove_slot_adjusts_panel_index() {
         let mut state = State::new(vec!["echo".into()]);
         // Add two more slots.
-        let _ = state.update(Message::TrainUnit(ModelTier::Haiku));
+        let _ = state.update(Message::TrainUnit(ModelTier::Sonnet));
         state.slots.last_mut().unwrap().status = AgentStatus::Idle;
-        let _ = state.update(Message::TrainUnit(ModelTier::Opus));
+        let _ = state.update(Message::TrainUnit(ModelTier::Sonnet));
         state.slots.last_mut().unwrap().status = AgentStatus::Ready(3);
 
         // Panel points to slot 3 (index 3).

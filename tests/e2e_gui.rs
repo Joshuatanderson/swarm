@@ -375,7 +375,7 @@ fn get_tier(
 }
 
 #[test]
-fn train_haiku_sheep() {
+fn train_new_villager() {
     let socket_path = unique_socket_path("train");
     let _proc = GuiProcess::spawn(&["sh", "-c", "echo ready; exec cat"], &socket_path);
 
@@ -387,8 +387,8 @@ fn train_haiku_sheep() {
     let initial_count = get_slot_count(&mut writer, &mut reader);
     assert_eq!(initial_count, 2, "expected 2 initial slots, got {initial_count}");
 
-    // Train a haiku sheep.
-    fire(&mut writer, r#"{"cmd":"train","data":"haiku"}"#);
+    // Train a new villager.
+    fire(&mut writer, r#"{"cmd":"train","data":"sonnet"}"#);
 
     // Wait for the new slot to appear.
     for _ in 0..200 {
@@ -401,9 +401,9 @@ fn train_haiku_sheep() {
     let new_count = get_slot_count(&mut writer, &mut reader);
     assert_eq!(new_count, initial_count + 1, "expected slot count to increase by 1");
 
-    // Verify the new slot's tier is haiku.
+    // Verify the new slot's tier is sonnet.
     let tier = get_tier(&mut writer, &mut reader, new_count - 1);
-    assert_eq!(tier, "haiku", "expected haiku tier, got {tier}");
+    assert_eq!(tier, "sonnet", "expected sonnet tier, got {tier}");
 
     // Verify the new slot starts running (pending then ready).
     wait_for_status(&mut writer, &mut reader, new_count - 1, "ready");
@@ -430,7 +430,7 @@ fn remove_slot() {
     let initial_count = get_slot_count(&mut writer, &mut reader);
 
     // Train a new slot.
-    fire(&mut writer, r#"{"cmd":"train","data":"opus"}"#);
+    fire(&mut writer, r#"{"cmd":"train","data":"sonnet"}"#);
 
     // Wait for it to appear.
     for _ in 0..200 {
