@@ -20,6 +20,7 @@ pub enum SoundCategory {
     Action,
     Alarm,
     Ui,
+    BuildingSelect,
 }
 
 impl SoundCategory {
@@ -30,6 +31,7 @@ impl SoundCategory {
             SoundCategory::Action => &FEMALE_ACTION_SOUNDS,
             SoundCategory::Alarm => &ALARM_SOUNDS,
             SoundCategory::Ui => &UI_SOUNDS,
+            SoundCategory::BuildingSelect => &BUILDING_SELECT_SOUNDS,
         }
     }
 
@@ -41,9 +43,10 @@ impl SoundCategory {
             (SoundCategory::Acknowledge, Gender::Female) => &FEMALE_ACKNOWLEDGE_SOUNDS,
             (SoundCategory::Action, Gender::Male) => &MALE_ACTION_SOUNDS,
             (SoundCategory::Action, Gender::Female) => &FEMALE_ACTION_SOUNDS,
-            // Alarm and Ui are ungendered.
+            // Alarm, Ui, and BuildingSelect are ungendered.
             (SoundCategory::Alarm, _) => &ALARM_SOUNDS,
             (SoundCategory::Ui, _) => &UI_SOUNDS,
+            (SoundCategory::BuildingSelect, _) => &BUILDING_SELECT_SOUNDS,
         }
     }
 }
@@ -148,6 +151,10 @@ static UI_SOUNDS: [&[u8]; 2] = [
     include_bytes!("../assets/sounds/ui/gamesetup_join.ogg"),
 ];
 
+static BUILDING_SELECT_SOUNDS: [&[u8]; 1] = [
+    include_bytes!("../assets/sounds/building/sel_civ_center.ogg"),
+];
+
 // ── AudioEngine ─────────────────────────────────────────────────────────────
 
 /// Lazy audio engine: defers CoreAudio initialization until the first sound
@@ -216,12 +223,13 @@ impl AudioEngine {
 mod tests {
     use super::*;
 
-    const ALL_CATEGORIES: [SoundCategory; 5] = [
+    const ALL_CATEGORIES: [SoundCategory; 6] = [
         SoundCategory::Death,
         SoundCategory::Acknowledge,
         SoundCategory::Action,
         SoundCategory::Alarm,
         SoundCategory::Ui,
+        SoundCategory::BuildingSelect,
     ];
 
     const ALL_GENDERS: [Gender; 2] = [Gender::Male, Gender::Female];

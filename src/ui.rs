@@ -132,32 +132,42 @@ pub enum OutputView {
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum ModelTier {
+    Haiku,
     #[default]
     Sonnet,
+    Opus,
 }
 
 impl ModelTier {
     pub fn model_flag(self) -> &'static str {
         match self {
+            Self::Haiku => "claude-haiku-4-5-20251001",
             Self::Sonnet => "claude-sonnet-4-6",
+            Self::Opus => "claude-opus-4-6",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::Haiku => "Haiku",
             Self::Sonnet => "Sonnet",
+            Self::Opus => "Opus",
         }
     }
 
     pub fn unit_name(self) -> &'static str {
         match self {
+            Self::Haiku => "Villager",
             Self::Sonnet => "Villager",
+            Self::Opus => "Villager",
         }
     }
 
     pub fn sprite_size(self) -> f32 {
         match self {
+            Self::Haiku => UNIT_SPRITE_SIZE_SONNET,
             Self::Sonnet => UNIT_SPRITE_SIZE_SONNET,
+            Self::Opus => UNIT_SPRITE_SIZE_SONNET,
         }
     }
 }
@@ -967,6 +977,10 @@ impl State {
                     self.panel = None;
                 } else {
                     self.panel = Some(PanelContent::TownCentre);
+                    if !self.muted {
+                        self.audio
+                            .play(crate::audio::SoundCategory::BuildingSelect);
+                    }
                 }
                 Task::none()
             }
@@ -1315,7 +1329,15 @@ impl State {
                 .width(sprite_size)
                 .height(sprite_size);
 
-            let unit_btn = button(unit_stack)
+            let tier_label = text(s.model_tier.label())
+                .size(FONT_TINY)
+                .align_x(iced::Alignment::Center);
+
+            let unit_with_label = column![unit_stack, tier_label]
+                .align_x(iced::Alignment::Center)
+                .spacing(SPACING_TIGHT);
+
+            let unit_btn = button(unit_with_label)
                 .style(move |theme: &iced::Theme, status| {
                     let palette = theme.extended_palette();
                     let border_color = if is_active {
@@ -1407,7 +1429,7 @@ impl State {
     fn view_production_panel(&self) -> Element<'_, Message> {
         let title = text("Town Centre").size(FONT_TITLE);
 
-        let tiers = [ModelTier::Sonnet];
+        let tiers = [ModelTier::Opus, ModelTier::Sonnet, ModelTier::Haiku];
         let mut rows_col = column![].spacing(SPACING_WIDE);
 
         for &tier in &tiers {

@@ -179,6 +179,8 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
                             "train" => {
                                 let tier = match parsed.data.as_deref() {
                                     Some("sonnet") | None => ModelTier::Sonnet,
+                                    Some("haiku") => ModelTier::Haiku,
+                                    Some("opus") => ModelTier::Opus,
                                     Some(other) => {
                                         reply(
                                             &mut writer,
@@ -204,7 +206,9 @@ pub fn start(shared: Arc<Mutex<TestState>>) -> Task<Message> {
                                 let tier_str = {
                                     let state = shared.lock().unwrap();
                                     match state.slots[parsed.slot].tier {
+                                        ModelTier::Haiku => "haiku",
                                         ModelTier::Sonnet => "sonnet",
+                                        ModelTier::Opus => "opus",
                                     }
                                 };
                                 reply(
