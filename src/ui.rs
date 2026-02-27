@@ -338,21 +338,28 @@ impl State {
             Message::InputSubmitted(slot) => {
                 let s = &mut self.slots[slot];
                 let input = std::mem::take(&mut s.input_text);
-                s.log_input(format!("{}\r", input).as_bytes());
-                if let Some(ref session) = s.session {
-                    // Send text and Enter as separate writes so the child
-                    // process sees them as distinct events (Claude Code in
-                    // raw mode treats an atomic text+CR as a single burst
-                    // rather than "type then submit").
-                    let _ = session.send(input.as_bytes());
-                    let _ = session.send(b"\r");
-                }
-                Task::none()
+                Task::done(Message::SendInput(slot, format!("{}\r", input)))
             }
             Message::SendInput(slot, data) => {
                 self.slots[slot].log_input(data.as_bytes());
                 if let Some(ref session) = self.slots[slot].session {
-                    let _ = session.send(data.as_bytes());
+                    // Split text from trailing control characters (bytes < 0x20
+                    // except tab). A real terminal delivers keystrokes with
+                    // natural timing gaps; raw-mode programs like Claude Code
+                    // only recognize control chars (Enter, Ctrl-C, etc.) when
+                    // they arrive as a separate read() event. Deferring the
+                    // trailing control chars to the next Iced update cycle
+                    // ensures the PTY flushes the text before the control
+                    // char arrives — no sleeps, just event-loop yield.
+                    let bytes = data.as_bytes();
+                    let split = bytes.len()
+                        - bytes.iter().rev().take_while(|&&b| b < 0x20 && b != b'\t').count();
+                    if split > 0 && split < bytes.len() {
+                        let _ = session.send(&bytes[..split]);
+                        let tail = String::from_utf8_lossy(&bytes[split..]).into_owned();
+                        return Task::done(Message::SendInput(slot, tail));
+                    }
+                    let _ = session.send(bytes);
                 }
                 Task::none()
             }
