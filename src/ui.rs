@@ -41,6 +41,10 @@ const TAB_ICON_SIZE: f32 = 16.0;
 const GLOBAL_PADDING: f32 = 16.0;
 const RULE_THICKNESS: f32 = 1.0;
 
+// Top resource bar.
+const TOPBAR_ICON_SIZE: f32 = 20.0;
+const FONT_TOPBAR: f32 = 14.0;
+
 // Button style.
 const BORDER_RADIUS: f32 = 4.0;
 const BORDER_WIDTH: f32 = 1.0;
@@ -74,6 +78,7 @@ pub enum Message {
     ClosePanel,
     ToggleView(usize),
     SwitchSlot(i32),
+    SelectAnySlot,
     KeyboardIgnored,
     Quit,
 }
@@ -370,6 +375,7 @@ pub struct State {
     panel_open: bool,
     test_state: Arc<Mutex<crate::test_harness::TestState>>,
     terrain_handle: image::Handle,
+    villager_portrait_handle: image::Handle,
     villager_iso_handle: image::Handle,
     shadow_handle: image::Handle,
     kill_handle: image::Handle,
@@ -389,6 +395,9 @@ impl State {
             test_state: Arc::new(Mutex::new(crate::test_harness::TestState::new())),
             terrain_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/terrain_desert.png").as_slice(),
+            ),
+            villager_portrait_handle: image::Handle::from_bytes(
+                include_bytes!("../assets/unit_villager.png").as_slice(),
             ),
             villager_iso_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_villager_iso.png").as_slice(),
@@ -432,7 +441,7 @@ impl State {
             Message::OutputChunk { slot, .. } => Some(*slot),
             Message::SendInput(s, _) => Some(*s),
             Message::SelectSlot(_) | Message::ClosePanel | Message::SwitchSlot(_)
-            | Message::KeyboardIgnored | Message::Quit => None,
+            | Message::SelectAnySlot | Message::KeyboardIgnored | Message::Quit => None,
         };
         if let Some(idx) = slot_idx {
             if idx >= self.slots.len() {
@@ -519,6 +528,13 @@ impl State {
                     .rem_euclid(NUM_SLOTS as i32) as usize;
                 Task::done(Message::SelectSlot(new_idx))
             }
+            Message::SelectAnySlot => {
+                if !self.panel_open {
+                    Task::done(Message::SelectSlot(self.active_slot))
+                } else {
+                    Task::none()
+                }
+            }
             Message::ToggleView(slot) => {
                 let s = &mut self.slots[slot];
                 s.output_view = match s.output_view {
@@ -559,6 +575,11 @@ impl State {
                 }
                 _ => Message::KeyboardIgnored,
             },
+            keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(c),
+                modifiers,
+                ..
+            } if c.as_ref() == "l" && modifiers.is_empty() => Message::SelectAnySlot,
             _ => Message::KeyboardIgnored,
         })
     }
@@ -591,7 +612,7 @@ impl State {
         }
 
         column![
-            text("Seshat Swarm").size(FONT_TITLE),
+            self.view_top_bar(),
             rule::horizontal(RULE_THICKNESS),
             content,
         ]
@@ -599,6 +620,40 @@ impl State {
         .padding(GLOBAL_PADDING)
         .width(Length::Fill)
         .height(Length::Fill)
+        .into()
+    }
+
+    fn view_top_bar(&self) -> Element<'_, Message> {
+        // RTS-style resource/unit bar along the top.
+        // DEV NOTE: NUM_SLOTS is currently a compile-time constant (2).
+        // This will become dynamic when we add the ability to spawn/remove
+        // agents at runtime.  The top bar count should then reflect the
+        // live Vec<AgentSlot> length.
+        let idle_count = self
+            .slots
+            .iter()
+            .filter(|s| s.status == AgentStatus::Idle)
+            .count();
+
+        let villager_icon = image(&self.villager_portrait_handle)
+            .content_fit(ContentFit::Contain)
+            .width(TOPBAR_ICON_SIZE)
+            .height(TOPBAR_ICON_SIZE);
+
+        let count_label = text(format!("{}/{}", idle_count, NUM_SLOTS)).size(FONT_TOPBAR);
+
+        let unit_group = row![villager_icon, count_label]
+            .spacing(SPACING_TIGHT)
+            .align_y(iced::Alignment::Center);
+
+        row![
+            text("Seshat Swarm").size(FONT_TITLE),
+            iced::widget::Space::new().width(Length::Fill),
+            unit_group,
+        ]
+        .spacing(SPACING_NORMAL)
+        .align_y(iced::Alignment::Center)
+        .width(Length::Fill)
         .into()
     }
 
