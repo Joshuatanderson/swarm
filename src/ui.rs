@@ -50,6 +50,7 @@ const BORDER_RADIUS: f32 = 4.0;
 const BORDER_WIDTH: f32 = 1.0;
 const HOVER_ALPHA: f32 = 0.15;
 const DISABLED_ALPHA: f32 = 0.3;
+const KILL_BUTTON_COLOR: iced::Color = iced::Color::from_rgb(0.8, 0.15, 0.15);
 
 // Channel buffer size for output streaming.
 const STREAM_BUFFER: usize = 32;
@@ -381,6 +382,7 @@ pub struct State {
     kill_handle: image::Handle,
     filtered_handle: image::Handle,
     raw_handle: image::Handle,
+    audio: Option<crate::audio::AudioEngine>,
 }
 
 impl State {
@@ -414,6 +416,7 @@ impl State {
             raw_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/icon_raw.png").as_slice(),
             ),
+            audio: crate::audio::AudioEngine::new(),
         }
     }
 
@@ -459,6 +462,9 @@ impl State {
             Message::Kill(slot) => {
                 self.slots[slot].kill();
                 self.panel_open = false;
+                if let Some(ref audio) = self.audio {
+                    audio.play(crate::audio::SoundCategory::Death);
+                }
                 Task::none()
             }
             Message::OutputChunk { slot, data } => {
@@ -520,6 +526,9 @@ impl State {
                 }
             }
             Message::ClosePanel => {
+                if !self.panel_open {
+                    return Task::none();
+                }
                 self.panel_open = false;
                 Task::none()
             }
@@ -549,7 +558,9 @@ impl State {
                 };
                 Task::none()
             }
-            Message::KeyboardIgnored => Task::none(),
+            // KeyboardIgnored is a no-op: skip sync_test_state() to avoid
+            // cloning output_log + parsing vt100 on every unhandled keystroke.
+            Message::KeyboardIgnored => return Task::none(),
             Message::Quit => {
                 // Kill all running sessions before exiting.
                 for slot in &mut self.slots {
@@ -786,7 +797,7 @@ impl State {
                 .height(KILL_ICON_SIZE),
         )
         .style(|_theme, status| {
-            let red = iced::Color::from_rgb(0.8, 0.15, 0.15);
+            let red = KILL_BUTTON_COLOR;
             let mut style = iced::widget::button::Style {
                 background: None,
                 border: iced::Border {
