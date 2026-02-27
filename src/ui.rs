@@ -28,6 +28,11 @@ const SPACING_WIDE: f32 = 12.0;
 const MAP_PANEL_PORTION: u16 = 2;  // FillPortion(2) of 5 => ~40%
 const CHAT_PANEL_PORTION: u16 = 3; // FillPortion(3) of 5 => ~60%
 
+// Tier tint colours (RGB multipliers applied to base sprite at load time).
+const TINT_OPUS: [f32; 3] = [1.0, 0.55, 0.55];   // red
+const TINT_SONNET: [f32; 3] = [1.0, 1.0, 0.55];   // yellow
+const TINT_HAIKU: [f32; 3] = [0.55, 1.0, 0.55];   // green
+
 // Unit isometric sprite layout.
 const UNIT_SPRITE_SIZE_SONNET: f32 = 55.0;   // Sonnet (villager)
 const UNIT_SPRITE_SPACING: f32 = 10.0;       // tighter spacing for smaller units
@@ -168,6 +173,22 @@ impl ModelTier {
             Self::Haiku => UNIT_SPRITE_SIZE_SONNET,
             Self::Sonnet => UNIT_SPRITE_SIZE_SONNET,
             Self::Opus => UNIT_SPRITE_SIZE_SONNET,
+        }
+    }
+
+    fn tint(self) -> [f32; 3] {
+        match self {
+            Self::Haiku => TINT_HAIKU,
+            Self::Sonnet => TINT_SONNET,
+            Self::Opus => TINT_OPUS,
+        }
+    }
+
+    fn label_color(self) -> iced::Color {
+        match self {
+            Self::Haiku => iced::Color::from_rgb(0.2, 0.8, 0.2),
+            Self::Sonnet => iced::Color::from_rgb(0.85, 0.75, 0.0),
+            Self::Opus => iced::Color::from_rgb(0.9, 0.2, 0.2),
         }
     }
 }
@@ -723,8 +744,6 @@ pub struct State {
     test_state: Arc<Mutex<crate::test_harness::TestState>>,
     terrain_handle: image::Handle,
     villager_portrait_handle: image::Handle,
-    villager_iso_handle: image::Handle,
-    villager_male_iso_handle: image::Handle,
     shadow_female_handle: image::Handle,
     shadow_male_handle: image::Handle,
     civic_centre_handle: image::Handle,
@@ -739,6 +758,34 @@ pub struct State {
     death_cries_enabled: bool,
     death_cries_handle: image::Handle,
     death_cries_off_handle: image::Handle,
+    // Per-tier tinted sprite handles: [tier][gender] where gender 0=female, 1=male.
+    tinted_sprites: [[image::Handle; 2]; 3],
+}
+
+/// Decode PNG bytes, multiply RGB channels by a tint colour, return an Iced image handle.
+fn tint_png(png_bytes: &[u8], tint: [f32; 3]) -> image::Handle {
+    let img = ::image::load_from_memory(png_bytes)
+        .expect("embedded PNG should decode")
+        .into_rgba8();
+    let (w, h) = (img.width(), img.height());
+    let mut pixels = img.into_raw();
+    // Stride of 4 bytes per pixel (RGBA).
+    for chunk in pixels.chunks_exact_mut(4) {
+        chunk[0] = (chunk[0] as f32 * tint[0]).min(255.0) as u8;
+        chunk[1] = (chunk[1] as f32 * tint[1]).min(255.0) as u8;
+        chunk[2] = (chunk[2] as f32 * tint[2]).min(255.0) as u8;
+        // alpha unchanged
+    }
+    image::Handle::from_rgba(w, h, pixels)
+}
+
+/// Map ModelTier to an index into the tinted_sprites array.
+fn tier_index(tier: ModelTier) -> usize {
+    match tier {
+        ModelTier::Haiku => 0,
+        ModelTier::Sonnet => 1,
+        ModelTier::Opus => 2,
+    }
 }
 
 impl State {
@@ -755,12 +802,6 @@ impl State {
             terrain_handle: crate::terrain::generate(),
             villager_portrait_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_villager.png").as_slice(),
-            ),
-            villager_iso_handle: image::Handle::from_bytes(
-                include_bytes!("../assets/unit_villager_iso.png").as_slice(),
-            ),
-            villager_male_iso_handle: image::Handle::from_bytes(
-                include_bytes!("../assets/unit_villager_male_iso.png").as_slice(),
             ),
             shadow_female_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/unit_villager_shadow.png").as_slice(),
@@ -798,19 +839,30 @@ impl State {
             death_cries_off_handle: image::Handle::from_bytes(
                 include_bytes!("../assets/icon_death_cries_off.png").as_slice(),
             ),
+            tinted_sprites: {
+                let female_png = include_bytes!("../assets/unit_villager_iso.png").as_slice();
+                let male_png = include_bytes!("../assets/unit_villager_male_iso.png").as_slice();
+                let tiers = [ModelTier::Haiku, ModelTier::Sonnet, ModelTier::Opus];
+                [
+                    [tint_png(female_png, tiers[0].tint()), tint_png(male_png, tiers[0].tint())],
+                    [tint_png(female_png, tiers[1].tint()), tint_png(male_png, tiers[1].tint())],
+                    [tint_png(female_png, tiers[2].tint()), tint_png(male_png, tiers[2].tint())],
+                ]
+            },
         }
     }
 
     /// Return (iso_handle, shadow_handle) for the given slot based on its tier and gender.
     fn sprite_handles_for(&self, slot: &AgentSlot) -> (&image::Handle, &image::Handle) {
-        match slot.gender {
-            crate::audio::Gender::Male => {
-                (&self.villager_male_iso_handle, &self.shadow_male_handle)
-            }
-            crate::audio::Gender::Female => {
-                (&self.villager_iso_handle, &self.shadow_female_handle)
-            }
-        }
+        let gender_idx = match slot.gender {
+            crate::audio::Gender::Male => 1,
+            crate::audio::Gender::Female => 0,
+        };
+        let shadow = match slot.gender {
+            crate::audio::Gender::Male => &self.shadow_male_handle,
+            crate::audio::Gender::Female => &self.shadow_female_handle,
+        };
+        (&self.tinted_sprites[tier_index(slot.model_tier)][gender_idx], shadow)
     }
 
     /// Helper to get the active agent slot index from the panel state.
@@ -1329,15 +1381,7 @@ impl State {
                 .width(sprite_size)
                 .height(sprite_size);
 
-            let tier_label = text(s.model_tier.label())
-                .size(FONT_TINY)
-                .align_x(iced::Alignment::Center);
-
-            let unit_with_label = column![unit_stack, tier_label]
-                .align_x(iced::Alignment::Center)
-                .spacing(SPACING_TIGHT);
-
-            let unit_btn = button(unit_with_label)
+            let unit_btn = button(unit_stack)
                 .style(move |theme: &iced::Theme, status| {
                     let palette = theme.extended_palette();
                     let border_color = if is_active {
@@ -1433,14 +1477,14 @@ impl State {
         let mut rows_col = column![].spacing(SPACING_WIDE);
 
         for &tier in &tiers {
-            let icon = image(&self.villager_iso_handle)
+            let icon = image(&self.tinted_sprites[tier_index(tier)][0])
                 .content_fit(ContentFit::Contain)
                 .width(PRODUCTION_ICON_SIZE)
                 .height(PRODUCTION_ICON_SIZE);
 
             let labels = column![
                 text(tier.unit_name()).size(FONT_BODY),
-                text(tier.label()).size(FONT_TINY),
+                text(tier.label()).size(FONT_TINY).color(tier.label_color()),
             ]
             .spacing(SPACING_TIGHT);
 
