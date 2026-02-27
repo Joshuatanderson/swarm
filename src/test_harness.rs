@@ -10,14 +10,12 @@
 //!   {"cmd":"content"}              or  {"cmd":"content","slot":1}
 //!   {"cmd":"send_input","data":"x"} or  {"cmd":"send_input","data":"x","slot":1}
 
-use crate::ui::{AgentStatus, Message};
+use crate::ui::{AgentStatus, Message, NUM_SLOTS};
 use iced::Task;
 use serde::Deserialize;
 use std::io::{BufRead, Write};
 use std::os::unix::net::UnixListener;
 use std::sync::{Arc, Mutex};
-
-const NUM_SLOTS: usize = 2;
 
 pub struct SlotState {
     pub status: AgentStatus,

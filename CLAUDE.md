@@ -27,6 +27,10 @@ and validate the script manually and then use that in order to save context.
   Always find the native hook, signal, or blocking primitive that the system
   provides. Examples: named pipes, condition variables, channels, fsevents —
   never `sleep()` or a deadline loop.
+- **No magic numbers.** Every literal used for layout, sizing, timing, buffer
+  capacity, or threshold must be a named constant at the top of the module.
+  The only acceptable inline literals are `0`, `1` (for
+  incrementing/indexing), and string literals.
 
 ## PTY input rule
 Trailing control chars (bytes < 0x20, except tab) MUST be split from text and
@@ -75,10 +79,10 @@ set. If you change the launch sequence in any one of these, update the others:
 
 # Testing quick reference
 ```
-# Headless (no GUI, fast — 11 tests, ~1.5s):
+# Headless (no GUI, fast — 7 tests):
 ~/.cargo/bin/cargo test
 
-# GUI unit tests (no display needed — 23 tests, ~0.2s):
+# GUI unit tests (no display needed — 36 tests):
 ~/.cargo/bin/cargo test --features gui --bin seshat-swarm
 
 # E2E (needs display — 5 tests, ~3s):

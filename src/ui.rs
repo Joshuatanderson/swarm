@@ -5,10 +5,42 @@ use iced::{
 use std::io::Write;
 use std::sync::{Arc, Mutex};
 
-const NUM_SLOTS: usize = 2;
+// ── Layout & style constants ─────────────────────────────────────────────────
+
+pub const NUM_SLOTS: usize = 2;
 const VT_COLS: u16 = 120;
 const VT_ROWS: u16 = 24;
 const VT_SCROLLBACK: usize = 1000;
+
+// Font sizes (pixels).
+const FONT_TITLE: f32 = 24.0;
+const FONT_BODY: f32 = 13.0;
+const FONT_SMALL: f32 = 12.0;
+const FONT_TINY: f32 = 11.0;
+
+// Spacing & layout (pixels).
+const SPACING_TIGHT: f32 = 4.0;
+const SPACING_NORMAL: f32 = 8.0;
+const SPACING_WIDE: f32 = 12.0;
+const SIDEBAR_WIDTH: f32 = 140.0;
+const GLOBAL_PADDING: f32 = 16.0;
+const RULE_THICKNESS: f32 = 1.0;
+
+// Button style.
+const BORDER_RADIUS: f32 = 4.0;
+const BORDER_WIDTH: f32 = 1.0;
+const HOVER_ALPHA: f32 = 0.15;
+const DISABLED_ALPHA: f32 = 0.3;
+
+// Channel buffer size for output streaming.
+const STREAM_BUFFER: usize = 32;
+
+// Status block detection: max lines that can be a status bar.
+const MAX_STATUS_LINES: usize = 3;
+
+// Byte formatting thresholds.
+const KB: usize = 1024;
+const MB: usize = 1024 * 1024;
 
 // ── Messages ─────────────────────────────────────────────────────────────────
 
@@ -197,7 +229,7 @@ impl AgentSlot {
             let slot = self.id;
 
             Task::stream(iced::stream::channel(
-                32,
+                STREAM_BUFFER,
                 move |mut sender: futures::channel::mpsc::Sender<Message>| async move {
                     let (done_tx, done_rx) = futures::channel::oneshot::channel::<()>();
                     std::thread::spawn(move || {
@@ -263,7 +295,7 @@ fn detect_status_block(lines: &[&str], min_start: usize) -> Option<usize> {
 
     // The block must be preceded by a blank line (i.e. block_start > min_start)
     // and be at most 3 lines long.
-    if block_start > min_start && (end - block_start) <= 3 {
+    if block_start > min_start && (end - block_start) <= MAX_STATUS_LINES {
         Some(block_start)
     } else {
         None
@@ -284,19 +316,19 @@ fn outlined_style(
         text_color: border_color,
         border: iced::Border {
             color: border_color,
-            width: 1.0,
-            radius: 4.0.into(),
+            width: BORDER_WIDTH,
+            radius: BORDER_RADIUS.into(),
         },
         ..Default::default()
     };
     if matches!(status, iced::widget::button::Status::Hovered) {
         style.background = Some(iced::Background::Color(
-            border_color.scale_alpha(0.15),
+            border_color.scale_alpha(HOVER_ALPHA),
         ));
     }
     if matches!(status, iced::widget::button::Status::Disabled) {
-        style.text_color = text_color.scale_alpha(0.3);
-        style.border.color = text_color.scale_alpha(0.3);
+        style.text_color = text_color.scale_alpha(DISABLED_ALPHA);
+        style.border.color = text_color.scale_alpha(DISABLED_ALPHA);
     }
     style
 }
@@ -452,9 +484,41 @@ impl State {
         let active = self.active_slot;
         let slot = &self.slots[active];
 
-        // Left panel: slot selector buttons.
-        // Active = filled primary, inactive = outlined.
-        let mut slot_list = column![].spacing(4).width(140);
+        let right_panel = column![
+            self.view_tab_bar(active, slot),
+            self.view_toolbar(active, slot),
+            self.view_output(slot),
+            self.view_input(active, slot),
+            rule::horizontal(RULE_THICKNESS),
+            self.view_bottom_bar(slot),
+        ]
+        .spacing(SPACING_NORMAL)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        let content = row![
+            self.view_sidebar(active),
+            container(rule::vertical(RULE_THICKNESS)).height(Length::Fill),
+            right_panel,
+        ]
+        .spacing(SPACING_NORMAL)
+        .width(Length::Fill)
+        .height(Length::Fill);
+
+        column![
+            text("Seshat Swarm").size(FONT_TITLE),
+            rule::horizontal(RULE_THICKNESS),
+            content,
+        ]
+        .spacing(SPACING_NORMAL)
+        .padding(GLOBAL_PADDING)
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
+    }
+
+    fn view_sidebar(&self, active: usize) -> Element<'_, Message> {
+        let mut slot_list = column![].spacing(SPACING_TIGHT).width(SIDEBAR_WIDTH);
         for s in &self.slots {
             let label = format!(
                 "{} [{}]",
@@ -466,97 +530,77 @@ impl State {
                 }
             );
             let is_active = s.id == active;
-            let btn = button(text(label).size(13))
+            let btn = button(text(label).size(FONT_BODY))
                 .width(Length::Fill)
-                .style(move |theme, status| toggle_style(is_active, theme, status));
-            let btn = btn.on_press(Message::SelectSlot(s.id));
+                .style(move |theme, status| toggle_style(is_active, theme, status))
+                .on_press(Message::SelectSlot(s.id));
             slot_list = slot_list.push(btn);
         }
+        slot_list.into()
+    }
 
-        // Right panel: controls + output + input for the active slot.
+    fn view_toolbar(&self, active: usize, slot: &AgentSlot) -> Element<'_, Message> {
         let launch_btn = button("Launch").on_press_maybe(
             (slot.status == AgentStatus::Idle).then_some(Message::Launch(active)),
         );
-
         let status_label = match &slot.status {
             AgentStatus::Idle => text("\u{2014}"),
             AgentStatus::Pending => text("Pending\u{2026}"),
             AgentStatus::Ready(_) => text("Ready"),
         };
-
         let kill_btn = button("Kill").on_press_maybe(
             matches!(slot.status, AgentStatus::Ready(_)).then_some(Message::Kill(active)),
         );
+        row![launch_btn, status_label, kill_btn]
+            .spacing(SPACING_WIDE)
+            .into()
+    }
 
-        // Tab bar: Filtered / Raw toggle.
+    fn view_tab_bar(&self, active: usize, slot: &AgentSlot) -> Element<'_, Message> {
         let is_filtered = slot.output_view == OutputView::Filtered;
-        let filtered_btn = button(text("Filtered").size(12))
+        let filtered_btn = button(text("Filtered").size(FONT_SMALL))
             .style(move |theme, status| toggle_style(is_filtered, theme, status))
             .on_press_maybe((!is_filtered).then_some(Message::ToggleView(active)));
-
-        let raw_btn = button(text("Raw").size(12))
+        let raw_btn = button(text("Raw").size(FONT_SMALL))
             .style(move |theme, status| toggle_style(!is_filtered, theme, status))
             .on_press_maybe(is_filtered.then_some(Message::ToggleView(active)));
+        row![filtered_btn, raw_btn].spacing(SPACING_TIGHT).into()
+    }
 
-        let tab_bar = row![filtered_btn, raw_btn].spacing(4);
-
-        let toolbar = row![launch_btn, status_label, kill_btn].spacing(12);
-
-        let output_content = match slot.output_view {
+    fn view_output(&self, slot: &AgentSlot) -> Element<'_, Message> {
+        let content = match slot.output_view {
             OutputView::Filtered => slot.content_text(),
             OutputView::Raw => slot.raw_log_cache.clone(),
         };
-
-        let output_area = scrollable(text(output_content).size(13))
+        scrollable(text(content).size(FONT_BODY))
             .anchor_bottom()
             .width(Length::Fill)
-            .height(Length::Fill);
+            .height(Length::Fill)
+            .into()
+    }
 
-        let input = text_input("Type here and press Enter\u{2026}", &slot.input_text)
+    fn view_input(&self, active: usize, slot: &AgentSlot) -> Element<'_, Message> {
+        text_input("Type here and press Enter\u{2026}", &slot.input_text)
             .on_input(move |v| Message::InputChanged(active, v))
-            .on_submit(Message::InputSubmitted(active));
+            .on_submit(Message::InputSubmitted(active))
+            .into()
+    }
 
-        let status_bar = text(slot.status_text()).size(11);
-
+    fn view_bottom_bar(&self, slot: &AgentSlot) -> Element<'_, Message> {
+        let status_bar = text(slot.status_text()).size(FONT_TINY);
         let byte_count = slot.output_log.len();
-        let byte_label = if byte_count < 1024 {
+        let byte_label = if byte_count < KB {
             format!("[{byte_count} bytes received]")
-        } else if byte_count < 1024 * 1024 {
-            format!("[{:.1} KB received]", byte_count as f64 / 1024.0)
+        } else if byte_count < MB {
+            format!("[{:.1} KB received]", byte_count as f64 / KB as f64)
         } else {
-            format!("[{:.1} MB received]", byte_count as f64 / (1024.0 * 1024.0))
+            format!("[{:.1} MB received]", byte_count as f64 / MB as f64)
         };
-        let byte_indicator = text(byte_label).size(11);
-
-        let bottom_bar = row![status_bar, iced::widget::Space::new().width(Length::Fill), byte_indicator]
-            .spacing(8)
-            .width(Length::Fill);
-
-        let right_panel =
-            column![tab_bar, toolbar, output_area, input, rule::horizontal(1), bottom_bar]
-                .spacing(8)
-                .width(Length::Fill)
-                .height(Length::Fill);
-
-        let content = row![
-            slot_list,
-            container(rule::vertical(1)).height(Length::Fill),
-            right_panel,
-        ]
-        .spacing(8)
-        .width(Length::Fill)
-        .height(Length::Fill);
-
-        column![
-            text("Seshat Swarm").size(24),
-            rule::horizontal(1),
-            content,
-        ]
-        .spacing(8)
-        .padding(16)
-        .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        let byte_indicator = text(byte_label).size(FONT_TINY);
+        row![status_bar, iced::widget::Space::new().width(Length::Fill), byte_indicator]
+            .spacing(SPACING_NORMAL)
+            .width(Length::Fill)
+            .into()
     }
 }
 
